@@ -108,6 +108,60 @@ fn has_lowered_vla_runtime(il:&Il,routine:crate::SymbolId) -> bool {
     }
     alloc && dealloc
 }
+// A compilation-local cache of successful immutable source validations.
+// Errors are not cached: diagnostics still refer to the actual use site.
+fn cached_cfg_value<K:Copy+Eq+std::hash::Hash,V:Copy>(
+    cache:&std::cell::RefCell<HashMap<K,V>>,key:K,
+    validate:impl FnOnce()->Result<V,CodegenError>,
+)->Result<V,CodegenError> {
+    if let Some(value)=cache.borrow().get(&key).copied() {return Ok(value);}
+    let value=validate()?;
+    cache.borrow_mut().insert(key,value);
+    Ok(value)
+}
+struct LoweringCatalog<'a> {
+    calls:&'a HashMap<crate::SymbolId,CallDeclaration>,
+    integer_types:std::cell::RefCell<HashMap<crate::TypeId,CAbiInt>>,
+    canonical_types:std::cell::RefCell<HashMap<crate::TypeId,crate::TypeId>>,
+    accesses:std::cell::RefCell<HashMap<crate::TypeId,MemoryAccess>>,
+    parameter_accesses:std::cell::RefCell<HashMap<crate::SymbolId,MemoryAccess>>,
+    global_types:std::cell::RefCell<HashMap<crate::SymbolId,Option<CAbiInt>>>,
+    global_scalars:std::cell::RefCell<HashMap<crate::SymbolId,CAbiInt>>,
+    parameter_symbols:HashSet<crate::SymbolId>,
+}
+impl<'a> LoweringCatalog<'a> {
+    fn new(il:&Il,calls:&'a HashMap<crate::SymbolId,CallDeclaration>)->Self {
+        Self {calls,integer_types:Default::default(),canonical_types:Default::default(),
+            accesses:Default::default(),parameter_accesses:Default::default(),
+            global_types:Default::default(),global_scalars:Default::default(),
+            parameter_symbols:il.function_parameters.iter().map(|p|p.symbol).collect()}
+    }
+    fn integer_expression(&self,il:&Il,graph:&Graph,id:ExpressionId)->Result<CAbiInt,CodegenError> {
+        let Some(ty)=graph.expression(id).and_then(|n|n.data.type_id) else {
+            return integer_expression_type(il,graph,id);
+        };
+        cached_cfg_value(&self.integer_types,ty,||integer_expression_type(il,graph,id))
+    }
+    fn canonical(&self,il:&Il,ty:crate::TypeId)->Result<crate::TypeId,CodegenError> {
+        cached_cfg_value(&self.canonical_types,ty,||canonical_abi_type(il,ty))
+    }
+    fn access(&self,il:&Il,ty:crate::TypeId)->Result<MemoryAccess,CodegenError> {
+        cached_cfg_value(&self.accesses,ty,||scalar_memory_access(il,ty))
+    }
+    fn parameter_access(&self,il:&Il,symbol:crate::SymbolId)->Result<MemoryAccess,CodegenError> {
+        cached_cfg_value(&self.parameter_accesses,symbol,||parameter_memory_access(il,symbol))
+    }
+    fn global_type(&self,il:&Il,symbol:crate::SymbolId)->Result<Option<CAbiInt>,CodegenError> {
+        cached_cfg_value(&self.global_types,symbol,||global_value_type(il,symbol).map(|(_,ty)|ty))
+    }
+    fn global_scalar(&self,il:&Il,symbol:crate::SymbolId)->Result<CAbiInt,CodegenError> {
+        cached_cfg_value(&self.global_scalars,symbol,||scalar_global(il,symbol).map(|(_,ty)|ty))
+    }
+}
+impl std::ops::Deref for LoweringCatalog<'_> {
+    type Target=HashMap<crate::SymbolId,CallDeclaration>;
+    fn deref(&self)->&Self::Target {self.calls}
+}
 /// CFG-only scalar local validation. Ordinary C++ generated temporaries
 /// still need explicit lifetime and value-category handling.
 /// Reject scalar widths the Cranelift reference backend cannot represent.
@@ -216,7 +270,7 @@ fn is_gnu_child(graph:&Graph,id:crate::graph::StatementId,parent:&str) -> bool {
 /// rejected, rather than assuming a source macro has no side effects.
 fn lower_gnu_block(
     graph:&Graph, id:crate::graph::StatementId,
-    params:&SymbolSlots<crate::SymbolId>, locals:&SymbolSlots<&crate::LocalVariable>, il:&Il, catalog: &HashMap<crate::SymbolId,CallDeclaration>
+    params:&SymbolSlots<crate::SymbolId>, locals:&SymbolSlots<&crate::LocalVariable>, il:&Il, catalog: &LoweringCatalog<'_>
 ) -> Result<Expr,CodegenError> {
     let root=graph.statement(id).ok_or_else(||invalid("missing GNU block"))?;
     if semantic(1,root.data.kind)!=2 {
@@ -247,7 +301,7 @@ fn lower_gnu_block(
                                     call_type_abi(il,declared)?
                                 };
                             if i<locals.len() {
-                                let access=scalar_memory_access(il,locals[i].ty)?;
+                                let access=catalog.access(il,locals[i].ty)?;
                                 if access!=MemoryAccess::Ordinary {
                                     effects.push(Expr::StoreQualified(ty,access,
                                         Box::new(Expr::AddressLocal(i)),Box::new(e)));
@@ -284,7 +338,7 @@ fn lower_gnu_block(
 }
 fn lower(
     graph: &Graph, id: crate::graph::StatementId,
-    params:&SymbolSlots<crate::SymbolId>, locals:&SymbolSlots<&crate::LocalVariable>, il: &Il, catalog: &HashMap<crate::SymbolId,CallDeclaration>
+    params:&SymbolSlots<crate::SymbolId>, locals:&SymbolSlots<&crate::LocalVariable>, il: &Il, catalog: &LoweringCatalog<'_>
 ) -> Result<Vec<Stmt>, CodegenError> {
     let node = graph.statement(id).ok_or_else(|| invalid("missing statement"))?;
     let path = &node.data.path;
@@ -377,7 +431,7 @@ fn lower(
             }
             let symbol = init.symbol.ok_or_else(|| invalid("initializer has no target"))?;
             let index=cfg_checked_local(il,locals,symbol)?;
-            let local_ty=canonical_abi_type(il,locals[index].ty)?;
+            let local_ty=catalog.canonical(il,locals[index].ty)?;
             let local_kind=semantic(4,il.types.iter()
                 .find(|t|t.id==local_ty).ok_or_else(||
                     invalid("initializer has no local type definition"))?.kind);
@@ -390,7 +444,7 @@ fn lower(
                     return Err(invalid("duplicate native aggregate initializer"));
                 }
                 if let Some(image)=matching.first() {
-                    if canonical_abi_type(il,image.ty)?!=local_ty ||
+                    if catalog.canonical(il,image.ty)?!=local_ty ||
                        image.bytes.len()!=byte_size(il,local_ty)? as usize ||
                        !valid_aggregate_image_len(image.bytes.len()) {
                         return Err(invalid("aggregate native image/type size mismatch"));
@@ -1091,21 +1145,21 @@ fn selected_field_access(
 /// Preserve a direct automatic object's declared qualifiers even when
 /// EDG converts its expression type to an unqualified rvalue type.
 fn lvalue_memory_access(
-    graph:&Graph,id:ExpressionId,locals:&SymbolSlots<&crate::LocalVariable>,il:&Il,
+    graph:&Graph,id:ExpressionId,locals:&SymbolSlots<&crate::LocalVariable>,il:&Il,catalog:&LoweringCatalog<'_>,
 ) -> Result<MemoryAccess,CodegenError> {
     let node=graph.expression(id).ok_or_else(||invalid("missing lvalue access"))?;
     if semantic(2,node.data.kind)==2 {
         if let Some(sym)=node.data.symbol_id {
             if let Some(local)=locals.slot(sym).and_then(|index|locals.get(index)) {
                 cfg_local_type(il,local)?;
-                return scalar_memory_access(il,local.ty);
+                return catalog.access(il,local.ty);
             }
         }
     }
     if semantic(2,node.data.kind)==2 {
         if let Some(sym)=node.data.symbol_id {
-            if il.function_parameters.iter().any(|p|p.symbol==sym) {
-                return parameter_memory_access(il,sym);
+            if catalog.parameter_symbols.contains(&sym) {
+                return catalog.parameter_access(il,sym);
             }
         }
     }
@@ -1188,7 +1242,7 @@ fn global_value_type(il:&Il,symbol:crate::SymbolId)
 }
 fn scalar_lvalue(
     graph: &Graph, id: ExpressionId, params:&SymbolSlots<crate::SymbolId>,
-    locals:&SymbolSlots<&crate::LocalVariable>, il: &Il,
+    locals:&SymbolSlots<&crate::LocalVariable>, il: &Il,catalog:&LoweringCatalog<'_>,
 ) -> Result<(ScalarPlace,CAbiInt), CodegenError> {
     let n = graph.expression(id).ok_or_else(|| invalid("missing scalar lvalue"))?;
     if semantic(2,n.data.kind) != 2 || !n.operands.is_empty() {
@@ -1196,21 +1250,21 @@ fn scalar_lvalue(
     }
     let symbol = n.data.symbol_id.ok_or_else(|| invalid("missing assignment symbol"))?;
     if let Some(i) = params.slot(symbol) {
-        if parameter_memory_access(il,symbol)?!=MemoryAccess::Ordinary {
+        if catalog.parameter_access(il,symbol)?!=MemoryAccess::Ordinary {
             return Err(invalid("qualified formal must use memory lvalue"));
         }
-        return Ok((ScalarPlace::Ssa(locals.len()+i),integer_expression_type(il,graph,id)?));
+        return Ok((ScalarPlace::Ssa(locals.len()+i),catalog.integer_expression(il,graph,id)?));
     }
     if let Some(index) = locals.slot(symbol) {
         let ty = cfg_local_type(il,locals[index])?;
-        if scalar_memory_access(il,locals[index].ty)?!=MemoryAccess::Ordinary {
+        if catalog.access(il,locals[index].ty)?!=MemoryAccess::Ordinary {
             // A qualified automatic local is an addressable object. Route
             // writes and RMW through the shared qualified lvalue operations.
             return Err(invalid("qualified automatic local must use memory lvalue"));
         }
         return Ok((ScalarPlace::Ssa(index),ty));
     }
-    let (_,ty) = scalar_global(il,symbol)?;
+    let ty = catalog.global_scalar(il,symbol)?;
     Ok((ScalarPlace::Memory(symbol),ty))
 }
 /// Byte size of a complete EDG C type, bounded before multiplication.
@@ -1764,7 +1818,7 @@ fn bitfield_promoted_type(layout:BitFieldLayout,base:CAbiInt)->CAbiInt {
 /// operand position. The stride is the size of the pointer's element type.
 fn lower_address(
     graph:&Graph,id:ExpressionId,params:&SymbolSlots<crate::SymbolId>,
-    locals:&SymbolSlots<&crate::LocalVariable>,il:&Il, catalog: &HashMap<crate::SymbolId,CallDeclaration>
+    locals:&SymbolSlots<&crate::LocalVariable>,il:&Il, catalog: &LoweringCatalog<'_>
 ) -> Result<Expr,CodegenError> {
     let node=graph.expression(id).ok_or_else(||invalid("missing lvalue"))?;
     match semantic(2,node.data.kind) {
@@ -1821,13 +1875,13 @@ fn lower_address(
                     }
                     let symbol=field_node.data.symbol_id
                         .ok_or_else(||invalid("field reference missing native symbol"))?;
-                    let base_type=canonical_abi_type(il,
+                    let base_type=catalog.canonical(il,
                         expression_type_id(graph,node.operands[0])?)?;
                     let owner=if op==52 {base_type} else {
                         let pointer=il.types.iter().find(|t|t.id==base_type
                             && semantic(4,t.kind)==5)
                             .ok_or_else(||invalid("arrow selection requires struct pointer"))?;
-                        canonical_abi_type(il,pointer.related
+                        catalog.canonical(il,pointer.related
                             .ok_or_else(||invalid("arrow pointer has no target type"))?)?
                     };
                     if !il.types.iter().any(|t|t.id==owner &&
@@ -1837,11 +1891,11 @@ fn lower_address(
                     let fields=checked_record_fields(il,owner)?;
                     let field=fields.into_iter().find(|f|f.symbol==symbol)
                         .ok_or_else(||invalid("field does not belong to selected struct"))?;
-                    if scalar_memory_access(il,field.ty)?==MemoryAccess::Ordinary {
+                    if catalog.access(il,field.ty)?==MemoryAccess::Ordinary {
                         check_plain_storage_type(il,expression_type_id(graph,id)?)?;
                     }
-                    if canonical_abi_type(il,field.ty)? !=
-                        canonical_abi_type(il,expression_type_id(graph,id)?)? {
+                    if catalog.canonical(il,field.ty)? !=
+                        catalog.canonical(il,expression_type_id(graph,id)?)? {
                         return Err(invalid("field reference type disagrees with EDG record layout"));
                     }
                     let offset=i64::try_from(field.byte_offset)
@@ -2450,7 +2504,7 @@ fn lowered_vla_slot(arg:&Expr) -> Option<usize> {
 }
 fn lower_c_expression(
     graph: &Graph, id: ExpressionId, params:&SymbolSlots<crate::SymbolId>,
-    locals:&SymbolSlots<&crate::LocalVariable>, il: &Il, catalog: &HashMap<crate::SymbolId,CallDeclaration>
+    locals:&SymbolSlots<&crate::LocalVariable>, il: &Il, catalog: &LoweringCatalog<'_>
 ) -> Result<Expr, CodegenError> {
     let node = graph.expression(id).ok_or_else(|| invalid("missing expression"))?;
     // An EDG-generated pointer cast may already have erased the source type
@@ -2586,7 +2640,7 @@ fn lower_c_expression(
     // There is no load from executable memory: use the pointer value.
     if semantic(2,node.data.kind)==3 && node.operands.len()==1 &&
         node.data.operator.is_some_and(|op|semantic(3,op)==44) {
-        let ty=canonical_abi_type(il,expression_type_id(graph,id)?)?;
+        let ty=catalog.canonical(il,expression_type_id(graph,id)?)?;
         if il.types.iter().any(|t|t.id==ty && semantic(4,t.kind)==2) {
             callable_type_abi(il,ty)?;
             return lower_c_expression(graph,node.operands[0],params,locals,il, catalog);
@@ -2598,13 +2652,13 @@ fn lower_c_expression(
     if semantic(2,node.data.kind)==3 &&
         node.data.operator.is_some_and(|op|semantic(3,op)==18) &&
         node.operands.len()==2 {
-        let ty=canonical_abi_type(il,expression_type_id(graph,id)?)?;
+        let ty=catalog.canonical(il,expression_type_id(graph,id)?)?;
         if il.types.iter().any(|def|def.id==ty && matches!(semantic(4,def.kind),7|9)) {
             if node.data.parent.is_some() {
                 return Err(invalid("aggregate assignment value use unsupported"));
             }
             for &operand in &node.operands {
-                if canonical_abi_type(il,expression_type_id(graph,operand)?)?!=ty {
+                if catalog.canonical(il,expression_type_id(graph,operand)?)?!=ty {
                     return Err(invalid("struct copy operands have different types"));
                 }
             }
@@ -2617,7 +2671,7 @@ fn lower_c_expression(
             return Ok(Expr::CopyBytes(bytes,Box::new(dst),Box::new(src)));
         }
     }
-    let output = integer_expression_type(il, graph, id)?;
+    let output = catalog.integer_expression(il,graph,id)?;
     let wrap = |e| Expr::Normalize(output, Box::new(e));
     // Intercept bitfield ++/-- and compound writes before generic lvalue
     // lowering. A bitfield is not a separately addressable C scalar.
@@ -2629,7 +2683,7 @@ fn lower_c_expression(
             let left=node.operands[0];
             if let Some(layout)=selected_bitfield(graph,left,il)? {
                 let address=Box::new(lower_address(graph,left,params,locals,il, catalog)?);
-                let ty=integer_expression_type(il,graph,left)?;
+                let ty=catalog.integer_expression(il,graph,left)?;
                 let promotion=bitfield_promoted_type(layout,ty);
                 let updated=if op==29 || op==30 {
                     Expr::PostBitField(layout,if op==29 {1} else {-1},address)
@@ -2646,7 +2700,7 @@ fn lower_c_expression(
                         (promotion,Box::new(Expr::Constant(1)))
                     } else {
                         let rhs=node.operands[1];
-                        let rhs_ty=integer_expression_type(il,graph,rhs)?;
+                        let rhs_ty=catalog.integer_expression(il,graph,rhs)?;
                         let compute_ty=if matches!(kind,CCompoundOp::Shl|CCompoundOp::Shr) {
                             promotion
                         } else {common_integer_type(promotion,rhs_ty)};
@@ -2687,7 +2741,7 @@ fn lower_c_expression(
                 } else if let Some(index)=locals.slot(address.symbol) {
                     Expr::AddressLocal(index)
                 } else {
-                    global_value_type(il,address.symbol)?;
+                    catalog.global_type(il,address.symbol)?;
                     Expr::AddressGlobal(address.symbol)
                 };
                 if address.byte_offset==0 {base} else {
@@ -2703,25 +2757,25 @@ fn lower_c_expression(
         2 => {
             let symbol = node.data.symbol_id.ok_or_else(|| invalid("unresolved scalar variable"))?;
             if let Some(i) = params.slot(symbol) {
-                let access=parameter_memory_access(il,symbol)?;
+                let access=catalog.parameter_access(il,symbol)?;
                 if access==MemoryAccess::Ordinary {Expr::Local(locals.len()+i)}
                 else {Expr::LoadQualified(output,access,
                     Box::new(Expr::AddressLocal(locals.len()+i)))}
             } else {
                 if let Some(i) = locals.slot(symbol) {
                     let local_ty=cfg_local_type(il,locals[i])?;
-                    let canonical=canonical_abi_type(il,locals[i].ty)?;
+                    let canonical=catalog.canonical(il,locals[i].ty)?;
                     if il.types.iter().any(|d|d.id==canonical
                            && semantic(4,d.kind)==6) {
                         Expr::AddressLocal(i)
                     } else {
-                        let access=scalar_memory_access(il,locals[i].ty)?;
+                        let access=catalog.access(il,locals[i].ty)?;
                         if access==MemoryAccess::Ordinary {Expr::Local(i)}
                         else {Expr::LoadQualified(local_ty,access,
                             Box::new(Expr::AddressLocal(i)))}
                     }
                 } else {
-                    let (_,ty)=global_value_type(il,symbol)?;
+                    let ty=catalog.global_type(il,symbol)?;
                     if ty.is_none() { Expr::AddressGlobal(symbol) }
                     else { Expr::Global(symbol) }
                 }
@@ -2734,7 +2788,7 @@ fn lower_c_expression(
                 match op {
                     52 | 53 if operands.len()==2 => {
                         let address=lower_address(graph,id,params,locals,il, catalog)?;
-                        let canonical=canonical_abi_type(il,expression_type_id(graph,id)?)?;
+                        let canonical=catalog.canonical(il,expression_type_id(graph,id)?)?;
                         if let Some(layout)=selected_bitfield(graph,id,il)? {
                             Expr::LoadBitField(layout,Box::new(address))
                         } else if il.types.iter().any(|d|d.id==canonical &&
@@ -2758,7 +2812,7 @@ fn lower_c_expression(
                     },
                     44 if operands.len()==1 => {
                         let address=lower_address(graph,id,params,locals,il, catalog)?;
-                        let canonical=canonical_abi_type(il,expression_type_id(graph,id)?)?;
+                        let canonical=catalog.canonical(il,expression_type_id(graph,id)?)?;
                         if il.types.iter().any(|d|d.id==canonical && semantic(4,d.kind)==6) {
                             address
                         } else {
@@ -2772,7 +2826,7 @@ fn lower_c_expression(
                     }
                     45 if operands.len()==2 => {
                         let address=lower_address(graph,id,params,locals,il, catalog)?;
-                        let canonical=canonical_abi_type(il,expression_type_id(graph,id)?)?;
+                        let canonical=catalog.canonical(il,expression_type_id(graph,id)?)?;
                         if il.types.iter().any(|d|d.id==canonical && semantic(4,d.kind)==6) {
                             address
                         } else {
@@ -2815,7 +2869,7 @@ fn lower_c_expression(
                         Expr::PointerOffset(Box::new(base),Box::new(index),stride)
                     }
                 } else {
-                    let (place,ty)=scalar_lvalue(graph,a,params,locals,il)?;
+                    let (place,ty)=scalar_lvalue(graph,a,params,locals,il,catalog)?;
                     if !is_pointer_like(il,expression_type_id(graph,a)?)? {
                         return Err(invalid("pointer compound assignment on nonpointer"));
                     }
@@ -2837,11 +2891,11 @@ fn lower_c_expression(
                     return Err(invalid("unary expression requires exactly one operand"));
                 }
                 if matches!(op,29|30|41|42) {
-                    let direct=scalar_lvalue(graph,operands[0],params,locals,il).ok();
+                    let direct=scalar_lvalue(graph,operands[0],params,locals,il,catalog).ok();
                     let (place,ty)=match direct {
                         Some((place,ty)) => (Some(place),ty),
                         None => {
-                            let ty=integer_expression_type(il,graph,operands[0])?;
+                            let ty=catalog.integer_expression(il,graph,operands[0])?;
                             // The expression must designate addressable storage.
                             let _=lower_address(graph,operands[0],params,locals,il, catalog)?;
                             (None,ty)
@@ -2859,7 +2913,7 @@ fn lower_c_expression(
                             Some(ScalarPlace::Ssa(i)) => Expr::PostLocal(i,ty,delta),
                             Some(ScalarPlace::Memory(s)) => Expr::PostGlobal(s,ty,delta),
                             None => {
-                                let access=lvalue_memory_access(graph,operands[0],locals,il)?;
+                                let access=lvalue_memory_access(graph,operands[0],locals,il,catalog)?;
                                 if access==MemoryAccess::Ordinary {
                                     Expr::PostAddress(ty,delta,address.unwrap())
                                 } else {
@@ -2877,7 +2931,7 @@ fn lower_c_expression(
                             Some(ScalarPlace::Memory(s)) => Expr::CompoundGlobal(s,ty,
                                 promoted_integer_type(ty),op,amount),
                             None => {
-                                let access=lvalue_memory_access(graph,operands[0],locals,il)?;
+                                let access=lvalue_memory_access(graph,operands[0],locals,il,catalog)?;
                                 if access==MemoryAccess::Ordinary {
                                     Expr::CompoundAddress(ty,promoted_integer_type(ty),
                                         op,address.unwrap(),amount)
@@ -2921,11 +2975,11 @@ fn lower_c_expression(
                 if operands.len() != 2 {
                     return Err(invalid("assignment expression requires 2 operands"));
                 }
-                let direct=scalar_lvalue(graph,operands[0],params,locals,il);
+                let direct=scalar_lvalue(graph,operands[0],params,locals,il,catalog);
                 let (place,ty) = match direct {
                     Ok((place,ty)) => (Some(place),ty),
                     Err(_) => {
-                        let ty=integer_expression_type(il,graph,operands[0])?;
+                        let ty=catalog.integer_expression(il,graph,operands[0])?;
                         // Require a structurally valid dereference/subscript
                         // rather than turning arbitrary expressions into lvalues.
                         let _=lower_address(graph,operands[0],params,locals,il, catalog)?;
@@ -2944,7 +2998,7 @@ fn lower_c_expression(
                             if let Some(layout)=selected_bitfield(graph,operands[0],il)? {
                                 Expr::StoreBitField(layout,address.unwrap(),rhs)
                             } else {
-                                let access=lvalue_memory_access(graph,operands[0],locals,il)?;
+                                let access=lvalue_memory_access(graph,operands[0],locals,il,catalog)?;
                                 if access==MemoryAccess::Ordinary {
                                     Expr::StoreAddress(ty,address.unwrap(),rhs)
                                 } else {
@@ -2962,7 +3016,7 @@ fn lower_c_expression(
                         39 => CCompoundOp::Or, 40 => CCompoundOp::Xor,
                         _ => unreachable!(),
                     };
-                    let rhs_ty=integer_expression_type(il,graph,operands[1])?;
+                    let rhs_ty=catalog.integer_expression(il,graph,operands[1])?;
                     let compute_ty=if matches!(kind,CCompoundOp::Shl|CCompoundOp::Shr) {
                         promoted_integer_type(ty)
                     } else {
@@ -2972,7 +3026,7 @@ fn lower_c_expression(
                         Some(ScalarPlace::Ssa(i)) => Expr::CompoundLocal(i,ty,compute_ty,kind,rhs),
                         Some(ScalarPlace::Memory(s)) => Expr::CompoundGlobal(s,ty,compute_ty,kind,rhs),
                         None => {
-                            let access=lvalue_memory_access(graph,operands[0],locals,il)?;
+                            let access=lvalue_memory_access(graph,operands[0],locals,il,catalog)?;
                             if access==MemoryAccess::Ordinary {
                                 Expr::CompoundAddress(ty,compute_ty,kind,address.unwrap(),rhs)
                             } else {
@@ -3012,8 +3066,8 @@ fn lower_c_expression(
                 if operands.len() != 2 {
                     return Err(invalid("binary expression requires two operands"));
                 }
-                let lhs_ty = integer_expression_type(il, graph, operands[0])?;
-                let rhs_ty = integer_expression_type(il, graph, operands[1])?;
+                let lhs_ty = catalog.integer_expression(il,graph,operands[0])?;
+                let rhs_ty = catalog.integer_expression(il,graph,operands[1])?;
                 let lhs_ptr=is_pointer_like(il,expression_type_id(graph,operands[0])?)?;
                 let rhs_ptr=is_pointer_like(il,expression_type_id(graph,operands[1])?)?;
                 if matches!(op,1|2) && (lhs_ptr ^ rhs_ptr) {
@@ -3148,6 +3202,7 @@ fn lower_qualified_initializers(
 }
 fn compile_il(il: &Il, catalog: &HashMap<crate::SymbolId,CallDeclaration>) -> Result<Vec<Routine>, CodegenError> {
     let graph = Graph::from_il(il).map_err(|e| invalid(format!("EDG graph: {e:?}")))?;
+    let catalog=LoweringCatalog::new(il,catalog);
     let mut out = Vec::new();
     let mut parameters_by_routine=HashMap::<_,Vec<_>>::new();
     for p in &il.function_parameters {parameters_by_routine.entry(p.routine).or_default().push(p);}
@@ -3171,7 +3226,7 @@ fn compile_il(il: &Il, catalog: &HashMap<crate::SymbolId,CallDeclaration>) -> Re
         let abi = cfg_routine_abi(il, name, routine, &args)?;
         let ids=SymbolSlots::new(args.iter().map(|p|p.symbol).collect(),|symbol|*symbol);
         let parameter_accesses=ids.iter().map(|sym|
-            parameter_memory_access(il,*sym)).collect::<Result<Vec<_>,_>>()?;
+            catalog.parameter_access(il,*sym)).collect::<Result<Vec<_>,_>>()?;
         let locals=SymbolSlots::new(locals_by_routine.get(&routine).cloned().unwrap_or_default(),|v|v.symbol);
         if locals.len().checked_add(ids.len()).is_none_or(|n|u32::try_from(n).is_err()) {
             return Err(invalid("local/parameter variable IDs not representable"));
@@ -3200,7 +3255,7 @@ fn compile_il(il: &Il, catalog: &HashMap<crate::SymbolId,CallDeclaration>) -> Re
             local_alignments.push(alignment);
         }
         local_types.extend(abi.parameters.iter().copied());
-        let mut body = lower(&graph, roots[0], &ids, &locals, il, catalog)?;
+        let mut body = lower(&graph, roots[0], &ids, &locals, il, &catalog)?;
         let labels=source_labels(&body)?;
         let initialized: HashSet<usize> =
             (locals.len()..(locals.len()+ids.len())).collect();
@@ -4913,6 +4968,20 @@ mod tests {
             std::fs::write(path,object).unwrap();
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cfg_successful_validation_cache_reuses_values_and_not_errors() {
+        let cache=std::cell::RefCell::new(HashMap::new());
+        let count=Cell::new(0);
+        for _ in 0..4096 {
+            assert_eq!(cached_cfg_value(&cache,crate::TypeId(1),||{
+                count.set(count.get()+1);Ok(64)
+            }).unwrap(),64);
+        }
+        assert_eq!(count.get(),1);
+        assert!(cached_cfg_value(&cache,crate::TypeId(2),||Err(invalid("bad type"))).is_err());
+        assert!(!cache.borrow().contains_key(&crate::TypeId(2)));
     }
 
     #[test]
