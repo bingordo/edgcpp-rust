@@ -100,7 +100,7 @@ fn source_pointee(
 }
 pub(super) fn lower(
     graph:&Graph,name:&str,args:&[ExpressionId],
-    params:&[crate::SymbolId],locals:&[&crate::LocalVariable],il:&Il,
+    params:&SymbolSlots<crate::SymbolId>,locals:&SymbolSlots<&crate::LocalVariable>,il:&Il,
     catalog:&HashMap<crate::SymbolId,CallDeclaration>,
 ) -> Result<Expr,CodegenError> {
     use crate::memory_order::{AtomicOperation,validate_compare_exchange};
