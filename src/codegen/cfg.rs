@@ -4860,7 +4860,9 @@ mod tests {
         }
         text.push_str("long global_sum(long x) { g127 = x; return g0 + g127 + g255; }\n");
         std::fs::write(&source,text).unwrap();
-        let compiled=crate::compile(&["--c11",source.to_str().unwrap()]).unwrap();
+        let compiled=crate::compile(&["edgcpfe","--c11",source.to_str().unwrap()]).unwrap();
+        assert_eq!(compiled.status,0);
+        assert_eq!(compiled.il.cpp_language,Some(false));
         let globals=compile_globals(&compiled.il).unwrap();
         assert_eq!(globals.len(),256);
         for g in &globals {
