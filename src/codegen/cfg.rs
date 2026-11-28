@@ -95,7 +95,9 @@ fn checked_integer_abi(info:&crate::CIntegerType) -> Result<CAbiInt,CodegenError
     Ok(CAbiInt {bits:info.bits,signed:info.signed,is_bool:info.is_bool})
 }
 fn cfg_local_type(il: &Il, local: &crate::LocalVariable) -> Result<CAbiInt, CodegenError> {
-    let lowered_vla=has_lowered_vla_runtime(il,local.routine);
+    // Only generated locals need the VLA runtime witness. Ordinary source
+    // locals must not scan the complete module expression table.
+    let lowered_vla=local.compiler_generated && has_lowered_vla_runtime(il,local.routine);
     if local.static_storage || local.structured_binding || local.handler_parameter ||
         (local.compiler_generated && !lowered_vla) {
         return Err(invalid(format!(
@@ -3128,6 +3130,8 @@ fn compile_il(il: &Il, catalog: &HashMap<crate::SymbolId,CallDeclaration>) -> Re
     for p in &il.function_parameters {parameters_by_routine.entry(p.routine).or_default().push(p);}
     let mut locals_by_routine=HashMap::<_,Vec<_>>::new();
     for v in &il.local_variables {locals_by_routine.entry(v.routine).or_default().push(v);}
+    let mut storage_sizes=HashMap::new();
+    let mut storage_alignments=HashMap::new();
     for entity in &il.entities {
         let crate::Entity::Routine { name, has_definition: true } = entity else { continue };
         let roots: Vec<_> = graph.roots(name).map(|(id,_)| id).collect();
@@ -3152,17 +3156,26 @@ fn compile_il(il: &Il, catalog: &HashMap<crate::SymbolId,CallDeclaration>) -> Re
         let mut local_types = locals.iter().map(|v| cfg_local_type(il,v))
             .collect::<Result<Vec<_>,_>>()?;
         let mut local_storage=locals.iter().map(|v| {
-            let bytes=byte_size(il,v.ty)?;
-            u32::try_from(bytes).map_err(|_|invalid("oversized local storage"))
+            match storage_sizes.entry(v.ty) {
+                std::collections::hash_map::Entry::Occupied(e)=>Ok(*e.get()),
+                std::collections::hash_map::Entry::Vacant(e)=>{
+                    let bytes=u32::try_from(byte_size(il,v.ty)?)
+                        .map_err(|_|invalid("oversized local storage"))?;
+                    Ok(*e.insert(bytes))
+                }
+            }
         }).collect::<Result<Vec<_>,_>>()?;
         local_storage.extend(abi.parameters.iter().zip(&abi.aggregate_parameters)
             .map(|(t,aggregate)|u32::from(aggregate.unwrap_or(t.bits/8))));
-        let mut local_alignments=locals.iter().map(|v|
-            storage_alignment(il,v.ty).map(|a|a.trailing_zeros() as u8))
-            .collect::<Result<Vec<_>,_>>()?;
-        local_alignments.extend(args.iter().map(|arg|
-            storage_alignment(il,arg.ty).map(|a|a.trailing_zeros() as u8))
-            .collect::<Result<Vec<_>,_>>()?);
+        let mut local_alignments=Vec::with_capacity(locals.len()+args.len());
+        for ty in locals.iter().map(|v|v.ty).chain(args.iter().map(|p|p.ty)) {
+            let alignment=match storage_alignments.entry(ty) {
+                std::collections::hash_map::Entry::Occupied(e)=>*e.get(),
+                std::collections::hash_map::Entry::Vacant(e)=>
+                    *e.insert(storage_alignment(il,ty)?.trailing_zeros() as u8),
+            };
+            local_alignments.push(alignment);
+        }
         local_types.extend(abi.parameters.iter().copied());
         let mut body = lower(&graph, roots[0], &ids, &locals, il, catalog)?;
         let labels=source_labels(&body)?;
