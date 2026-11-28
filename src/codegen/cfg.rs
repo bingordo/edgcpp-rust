@@ -66,6 +66,29 @@ struct Routine {
 }
 fn invalid(msg: impl Into<String>) -> CodegenError { CodegenError::InvalidFunction(msg.into()) }
 
+/// Preserve source slot order while indexing native symbol identities once.
+/// The first slot for a duplicate identity matches the previous slice search.
+struct SymbolSlots<T> {
+    ordered:Vec<T>,
+    by_symbol:HashMap<crate::SymbolId,usize>,
+}
+impl<T> SymbolSlots<T> {
+    fn new(ordered:Vec<T>,symbol:impl Fn(&T)->crate::SymbolId)->Self {
+        let mut by_symbol=HashMap::with_capacity(ordered.len());
+        for (index,value) in ordered.iter().enumerate() {
+            by_symbol.entry(symbol(value)).or_insert(index);
+        }
+        Self {ordered,by_symbol}
+    }
+    fn slot(&self,symbol:crate::SymbolId)->Option<usize> {
+        self.by_symbol.get(&symbol).copied()
+    }
+}
+impl<T> std::ops::Deref for SymbolSlots<T> {
+    type Target=[T];
+    fn deref(&self)->&Self::Target {&self.ordered}
+}
+
 /// Allow compiler-generated scalar locals only in the *specific* lowered
 /// EDG VLA runtime path, where the source frontend has already inserted
 /// allocation and deallocation calls. Do not reinterpret arbitrary C++
@@ -160,9 +183,9 @@ fn parameter_memory_access(
     Ok(access)
 }
 fn cfg_checked_local(
-    il: &Il, locals: &[&crate::LocalVariable], symbol: crate::SymbolId,
+    il: &Il, locals:&SymbolSlots<&crate::LocalVariable>, symbol: crate::SymbolId,
 ) -> Result<usize, CodegenError> {
-    let index = locals.iter().position(|v| v.symbol == symbol)
+    let index = locals.slot(symbol)
         .ok_or_else(|| invalid(format!("unsupported/nonlocal variable {}",symbol.0)))?;
     cfg_local_type(il, locals[index])?;
     Ok(index)
@@ -193,7 +216,7 @@ fn is_gnu_child(graph:&Graph,id:crate::graph::StatementId,parent:&str) -> bool {
 /// rejected, rather than assuming a source macro has no side effects.
 fn lower_gnu_block(
     graph:&Graph, id:crate::graph::StatementId,
-    params:&[crate::SymbolId], locals:&[&crate::LocalVariable], il:&Il, catalog: &HashMap<crate::SymbolId,CallDeclaration>
+    params:&SymbolSlots<crate::SymbolId>, locals:&SymbolSlots<&crate::LocalVariable>, il:&Il, catalog: &HashMap<crate::SymbolId,CallDeclaration>
 ) -> Result<Expr,CodegenError> {
     let root=graph.statement(id).ok_or_else(||invalid("missing GNU block"))?;
     if semantic(1,root.data.kind)!=2 {
@@ -261,7 +284,7 @@ fn lower_gnu_block(
 }
 fn lower(
     graph: &Graph, id: crate::graph::StatementId,
-    params: &[crate::SymbolId], locals: &[&crate::LocalVariable], il: &Il, catalog: &HashMap<crate::SymbolId,CallDeclaration>
+    params:&SymbolSlots<crate::SymbolId>, locals:&SymbolSlots<&crate::LocalVariable>, il: &Il, catalog: &HashMap<crate::SymbolId,CallDeclaration>
 ) -> Result<Vec<Stmt>, CodegenError> {
     let node = graph.statement(id).ok_or_else(|| invalid("missing statement"))?;
     let path = &node.data.path;
@@ -1068,12 +1091,12 @@ fn selected_field_access(
 /// Preserve a direct automatic object's declared qualifiers even when
 /// EDG converts its expression type to an unqualified rvalue type.
 fn lvalue_memory_access(
-    graph:&Graph,id:ExpressionId,locals:&[&crate::LocalVariable],il:&Il,
+    graph:&Graph,id:ExpressionId,locals:&SymbolSlots<&crate::LocalVariable>,il:&Il,
 ) -> Result<MemoryAccess,CodegenError> {
     let node=graph.expression(id).ok_or_else(||invalid("missing lvalue access"))?;
     if semantic(2,node.data.kind)==2 {
         if let Some(sym)=node.data.symbol_id {
-            if let Some(local)=locals.iter().find(|v|v.symbol==sym) {
+            if let Some(local)=locals.slot(sym).and_then(|index|locals.get(index)) {
                 cfg_local_type(il,local)?;
                 return scalar_memory_access(il,local.ty);
             }
@@ -1164,21 +1187,21 @@ fn global_value_type(il:&Il,symbol:crate::SymbolId)
     }
 }
 fn scalar_lvalue(
-    graph: &Graph, id: ExpressionId, params: &[crate::SymbolId],
-    locals: &[&crate::LocalVariable], il: &Il,
+    graph: &Graph, id: ExpressionId, params:&SymbolSlots<crate::SymbolId>,
+    locals:&SymbolSlots<&crate::LocalVariable>, il: &Il,
 ) -> Result<(ScalarPlace,CAbiInt), CodegenError> {
     let n = graph.expression(id).ok_or_else(|| invalid("missing scalar lvalue"))?;
     if semantic(2,n.data.kind) != 2 || !n.operands.is_empty() {
         return Err(invalid("assignment target must be direct scalar variable"));
     }
     let symbol = n.data.symbol_id.ok_or_else(|| invalid("missing assignment symbol"))?;
-    if let Some(i) = params.iter().position(|p| *p == symbol) {
+    if let Some(i) = params.slot(symbol) {
         if parameter_memory_access(il,symbol)?!=MemoryAccess::Ordinary {
             return Err(invalid("qualified formal must use memory lvalue"));
         }
         return Ok((ScalarPlace::Ssa(locals.len()+i),integer_expression_type(il,graph,id)?));
     }
-    if let Some(index) = locals.iter().position(|v| v.symbol == symbol) {
+    if let Some(index) = locals.slot(symbol) {
         let ty = cfg_local_type(il,locals[index])?;
         if scalar_memory_access(il,locals[index].ty)?!=MemoryAccess::Ordinary {
             // A qualified automatic local is an addressable object. Route
@@ -1740,17 +1763,17 @@ fn bitfield_promoted_type(layout:BitFieldLayout,base:CAbiInt)->CAbiInt {
 /// For subscript, EDG specifies that pointer and index may appear in either
 /// operand position. The stride is the size of the pointer's element type.
 fn lower_address(
-    graph:&Graph,id:ExpressionId,params:&[crate::SymbolId],
-    locals:&[&crate::LocalVariable],il:&Il, catalog: &HashMap<crate::SymbolId,CallDeclaration>
+    graph:&Graph,id:ExpressionId,params:&SymbolSlots<crate::SymbolId>,
+    locals:&SymbolSlots<&crate::LocalVariable>,il:&Il, catalog: &HashMap<crate::SymbolId,CallDeclaration>
 ) -> Result<Expr,CodegenError> {
     let node=graph.expression(id).ok_or_else(||invalid("missing lvalue"))?;
     match semantic(2,node.data.kind) {
         2 => {
             let sym=node.data.symbol_id.ok_or_else(||invalid("lvalue without symbol"))?;
-            if let Some(i)=params.iter().position(|v|*v==sym) {
+            if let Some(i)=params.slot(sym) {
                 return Ok(Expr::AddressLocal(locals.len()+i));
             }
-            if let Some(i)=locals.iter().position(|v|v.symbol==sym) {
+            if let Some(i)=locals.slot(sym) {
                 return Ok(Expr::AddressLocal(i));
             }
             // Globals require a validated EDG storage identity.
@@ -2426,8 +2449,8 @@ fn lowered_vla_slot(arg:&Expr) -> Option<usize> {
     }
 }
 fn lower_c_expression(
-    graph: &Graph, id: ExpressionId, params: &[crate::SymbolId],
-    locals: &[&crate::LocalVariable], il: &Il, catalog: &HashMap<crate::SymbolId,CallDeclaration>
+    graph: &Graph, id: ExpressionId, params:&SymbolSlots<crate::SymbolId>,
+    locals:&SymbolSlots<&crate::LocalVariable>, il: &Il, catalog: &HashMap<crate::SymbolId,CallDeclaration>
 ) -> Result<Expr, CodegenError> {
     let node = graph.expression(id).ok_or_else(|| invalid("missing expression"))?;
     // An EDG-generated pointer cast may already have erased the source type
@@ -2659,9 +2682,9 @@ fn lower_c_expression(
             } else if let Some(address)=il.constant_addresses.iter().find(|a|
                 a.function==node.data.function &&
                 a.statement_path==node.data.statement_path && a.path==node.data.path) {
-                let base=if let Some(index)=params.iter().position(|p|*p==address.symbol) {
+                let base=if let Some(index)=params.slot(address.symbol) {
                     Expr::AddressLocal(locals.len()+index)
-                } else if let Some(index)=locals.iter().position(|v|v.symbol==address.symbol) {
+                } else if let Some(index)=locals.slot(address.symbol) {
                     Expr::AddressLocal(index)
                 } else {
                     global_value_type(il,address.symbol)?;
@@ -2679,13 +2702,13 @@ fn lower_c_expression(
         },
         2 => {
             let symbol = node.data.symbol_id.ok_or_else(|| invalid("unresolved scalar variable"))?;
-            if let Some(i) = params.iter().position(|p| *p == symbol) {
+            if let Some(i) = params.slot(symbol) {
                 let access=parameter_memory_access(il,symbol)?;
                 if access==MemoryAccess::Ordinary {Expr::Local(locals.len()+i)}
                 else {Expr::LoadQualified(output,access,
                     Box::new(Expr::AddressLocal(locals.len()+i)))}
             } else {
-                if let Some(i) = locals.iter().position(|v| v.symbol == symbol) {
+                if let Some(i) = locals.slot(symbol) {
                     let local_ty=cfg_local_type(il,locals[i])?;
                     let canonical=canonical_abi_type(il,locals[i].ty)?;
                     if il.types.iter().any(|d|d.id==canonical
@@ -3092,7 +3115,7 @@ fn lower_c_expression(
 /// accesses. This retains observable initialization without treating a
 /// volatile/atomic local as an ordinary Cranelift SSA variable.
 fn lower_qualified_initializers(
-    body:&mut [Stmt],locals:&[&crate::LocalVariable],il:&Il,
+    body:&mut [Stmt],locals:&SymbolSlots<&crate::LocalVariable>,il:&Il,
 ) -> Result<(),CodegenError> {
     for stmt in body {
         match stmt {
@@ -3146,10 +3169,10 @@ fn compile_il(il: &Il, catalog: &HashMap<crate::SymbolId,CallDeclaration>) -> Re
             return Err(invalid("non-contiguous function parameters"));
         }
         let abi = cfg_routine_abi(il, name, routine, &args)?;
-        let ids: Vec<_> = args.iter().map(|p| p.symbol).collect();
+        let ids=SymbolSlots::new(args.iter().map(|p|p.symbol).collect(),|symbol|*symbol);
         let parameter_accesses=ids.iter().map(|sym|
             parameter_memory_access(il,*sym)).collect::<Result<Vec<_>,_>>()?;
-        let locals=locals_by_routine.get(&routine).cloned().unwrap_or_default();
+        let locals=SymbolSlots::new(locals_by_routine.get(&routine).cloned().unwrap_or_default(),|v|v.symbol);
         if locals.len().checked_add(ids.len()).is_none_or(|n|u32::try_from(n).is_err()) {
             return Err(invalid("local/parameter variable IDs not representable"));
         }
@@ -4890,6 +4913,18 @@ mod tests {
             std::fs::write(path,object).unwrap();
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn indexed_symbol_slots_preserve_order_and_first_identity() {
+        let slots=SymbolSlots::new((0..4096).rev().map(crate::SymbolId).collect(),|s|*s);
+        for id in 0..4096 {
+            assert_eq!(slots.slot(crate::SymbolId(id)),Some((4095-id) as usize));
+        }
+        assert_eq!(slots.slot(crate::SymbolId(4096)),None);
+        let duplicate=SymbolSlots::new(vec![crate::SymbolId(9),crate::SymbolId(1),crate::SymbolId(9)],|s|*s);
+        assert_eq!(duplicate.slot(crate::SymbolId(9)),Some(0));
+        assert_eq!(duplicate[2],crate::SymbolId(9));
     }
 
     #[test]
