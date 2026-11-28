@@ -6,6 +6,33 @@
 #include <vector>
 
 namespace edg_bridge {
+// One invocation owns only its active ancestors; nested invocations share
+// the identity set. Unwinding an incomplete traversal releases its entries.
+template<class Node>
+class active_ancestor_frame {
+  std::unordered_set<Node> &all;
+  std::vector<Node> owned;
+public:
+  explicit active_ancestor_frame(std::unordered_set<Node> &ancestors) : all(ancestors) {}
+  active_ancestor_frame(const active_ancestor_frame &) = delete;
+  active_ancestor_frame &operator=(const active_ancestor_frame &) = delete;
+  ~active_ancestor_frame() {
+    for (auto node : owned) all.erase(node);
+  }
+  bool enter(Node node) {
+    owned.push_back(node);
+    if (!all.insert(node).second) {
+      owned.pop_back();
+      return false;
+    }
+    return true;
+  }
+  void leave(Node node) {
+    all.erase(node);
+    owned.pop_back();
+  }
+};
+
 // Occurrence paths, not node identity, identify expression operands. A node
 // shared by disjoint paths is legal here; only an active ancestor is a cycle.
 // Keep a single mutable path plus a dynamic stack, not one full path per frame.

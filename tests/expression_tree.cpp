@@ -18,8 +18,27 @@ static bool walk(Node *root, std::vector<Entry> &entries)
         return true;
       });
 }
+// Simulate expression callbacks re-entering statement traversal, including
+// a true cross-invocation cycle, early return, and valid repeated occurrences.
+static void check_reentry(std::vector<Node> &chain, std::size_t i,
+                          std::unordered_set<Node *> &ancestors)
+{
+  edg_bridge::active_ancestor_frame<Node *> active(ancestors);
+  assert(active.enter(&chain[i]));
+  if (i != 0) assert(!active.enter(&chain[0]));
+  if (i + 1 < chain.size()) check_reentry(chain, i + 1, ancestors);
+  assert(ancestors.size() == i + 1);
+  if (i % 2 == 0) active.leave(&chain[i]);
+}
+
 int main()
 {
+  std::vector<Node> nested(256);
+  std::unordered_set<Node *> ancestors;
+  check_reentry(nested, 0, ancestors);
+  assert(ancestors.empty());
+  check_reentry(nested, 0, ancestors);
+  assert(ancestors.empty());
   std::vector<Entry> entries;
   Node root, a, b, leaf, external;
   root.child = &a; root.next = &external;

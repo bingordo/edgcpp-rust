@@ -3458,22 +3458,7 @@ static void emit_statements(a_statement_ptr head, const std::string &function,
   // Expression-owned statements can re-enter this traversal. Track active
   // ancestors across those calls rather than imposing a recursion limit.
   static thread_local std::unordered_set<a_statement_ptr> ancestors;
-  struct ActiveFrame {
-    std::unordered_set<a_statement_ptr> &all;
-    std::vector<a_statement_ptr> owned;
-    ~ActiveFrame() {
-      for (auto stmt : owned) all.erase(stmt);
-    }
-    bool enter(a_statement_ptr stmt) {
-      if (!all.insert(stmt).second) return false;
-      owned.push_back(stmt);
-      return true;
-    }
-    void leave(a_statement_ptr stmt) {
-      all.erase(stmt);
-      owned.pop_back();
-    }
-  } active{ancestors, {}};
+  edg_bridge::active_ancestor_frame<a_statement_ptr> active(ancestors);
 
   enum class TaskKind { List, Statement, Leave, Increment };
   struct Task {
