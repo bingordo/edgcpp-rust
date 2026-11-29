@@ -1041,6 +1041,8 @@ pub enum NativeExpressionPayload {
     GenericSelectedOperand(u32),
     /// Exact integer bits when representable; None is not evidence of zero.
     ConstantInteger { bits:Option<u64>, signed:bool },
+    /// Exact native IEEE binary32 or binary64 bit image.
+    ConstantFloat { width:u32, bits:u64 },
 }
 
 /// A variant-specific fact attached to exactly one original expression.
@@ -2100,6 +2102,11 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
                     if (fields[8].present() && bits.is_none()) ||
                        (variant==8 && bits.is_none()) {return;}
                     NativeExpressionPayload::ConstantInteger {bits,signed:variant==8}
+                }
+                9|10=>{
+                    let Some(bits)=fields[8].unsigned() else {return;};
+                    if variant==9 && bits>u64::from(u32::MAX) {return;}
+                    NativeExpressionPayload::ConstantFloat {width:if variant==9 {32} else {64},bits}
                 }
                 _=>return,
             };
@@ -4628,6 +4635,12 @@ fn validate_native_expression_variant_coverage(il:&Il)->Result<(),Error> {
             NativeExpressionPayload::TypeOperand(_)=>3,
             NativeExpressionPayload::SizeOrAlignmentType(_)=>4,
             NativeExpressionPayload::DynamicInitializer{..}=>5,
+            NativeExpressionPayload::ConstantFloat{width,bits}=>{
+                if width!=64 && (width!=32 || bits>u64::from(u32::MAX)) {
+                    return Err(Error::MalformedCallback);
+                }
+                7
+            }
             NativeExpressionPayload::ConstantInteger{bits,signed}=>{
                 if signed && bits.is_none() {return Err(Error::MalformedCallback);}
                 7
