@@ -2472,12 +2472,22 @@ static void emit_expression_variant(an_expr_node_ptr node, uint32_t context,
   uint32_t variant = 0;
   edgcpp_field payload = absent();
   switch (node->kind) {
-    case enk_constant:
-      // Record 107 uses an unsigned wire carrier; variant 8 marks signed bits.
-      payload = expression_integer_payload(node);
-      variant = payload.tag == WIRE_SIGNED ? 8 : 7;
-      if (payload.tag == WIRE_SIGNED) payload.tag = WIRE_UNSIGNED;
+    case enk_constant: {
+      // Record 107 uses an unsigned wire carrier; preserve exact integer
+      // and IEEE payload bits without numeric conversion.
+      auto constant = node->variant.constant.ptr;
+      uint32_t width = 0;
+      uint64_t bits = 0;
+      if (standard_float_image(constant, node->type, width, bits)) {
+        variant = width == 32 ? 9 : 10;
+        payload = num(bits);
+      } else {
+        payload = expression_integer_payload(node);
+        variant = payload.tag == WIRE_SIGNED ? 8 : 7;
+        if (payload.tag == WIRE_SIGNED) payload.tag = WIRE_UNSIGNED;
+      }
       break;
+    }
     case enk_builtin_operation:
       variant = 1;
       payload = num(static_cast<unsigned>(node->variant.builtin_operation.kind));
