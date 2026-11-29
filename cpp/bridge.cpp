@@ -2330,7 +2330,7 @@ static uint32_t emit_variable_type(a_variable_ptr var);
 static uint32_t emit_routine_type(a_routine_ptr routine);
 static void emit_statements(a_statement_ptr head, const std::string &function,
                             const std::string &parent, const std::string &edge,
-                            bool single = false;
+                            bool single = false);
 
 // A bounded structural snapshot of function statement trees. The path is
 // sequence-indexed, so parents can be recovered without exporting IL pointers.
