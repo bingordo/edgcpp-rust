@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for r in refs {
         let literal=output.il.global_literal_objects.iter()
             .find(|x|x.id==r.literal_id).ok_or("missing literal bytes")?;
-        assert_eq!(literal.bytes,b"pointer-offset\\0");
+        assert_eq!(literal.bytes,b"pointer-offset\0");
     }
     Ok(())
 }
