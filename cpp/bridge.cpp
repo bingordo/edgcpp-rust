@@ -1719,6 +1719,32 @@ struct NativeAggregateRelocations {
 // Exact target-machine byte image of EDG's own addressable string constant.
 // This is shared by the static aggregate image verifier and literal emitter.
 // Padding comes only from EDG's complete array extent, never source tokens.
+// Encode exactly the admitted native extent, including embedded NULs and
+// zero padding. All literal owners use the same byte-image implementation.
+static bool native_string_image(a_constant_ptr literal, uint64_t extent,
+                                std::string &encoded)
+{
+  if (literal == nullptr || literal->kind != ck_string ||
+      literal->variant.string.value == nullptr ||
+      !native_image_size_fits(extent)) return false;
+  const size_t bytes = static_cast<size_t>(extent);
+  const auto n = literal->variant.string.length;
+  if (n > bytes) return false;
+  // Check the final byte before encoding; zero padding supplies a sentinel.
+  const auto *data = reinterpret_cast<const unsigned char *>(
+      literal->variant.string.value);
+  if (n == bytes && data[bytes-1] != 0) return false;
+  static constexpr char digits[] = "0123456789abcdef";
+  encoded.clear();
+  encoded.reserve(bytes*2);
+  for (size_t i=0;i<bytes;++i) {
+    const unsigned char value = i<n ? data[i] : 0;
+    encoded.push_back(digits[value>>4]);
+    encoded.push_back(digits[value&15]);
+  }
+  return true;
+}
+
 static bool native_static_literal_image(a_constant_ptr literal,
                                         std::string &encoded) {
   if (literal == nullptr || literal->kind != ck_string ||
@@ -1734,20 +1760,7 @@ static bool native_static_literal_image(a_constant_ptr literal,
       element->size != 1 ||
       type->variant.array.variant.number_of_elements != type->size)
     return false;
-  const size_t bytes=static_cast<size_t>(type->size);
-  const size_t n=static_cast<size_t>(literal->variant.string.length);
-  if (n > bytes) return false;
-  std::vector<uint8_t> image(bytes,0);
-  std::memcpy(image.data(),literal->variant.string.value,n);
-  if (image.back()!=0) return false;
-  static constexpr char digits[]="0123456789abcdef";
-  encoded.clear();
-  encoded.reserve(image.size()*2);
-  for (const uint8_t value:image) {
-    encoded.push_back(digits[value>>4]);
-    encoded.push_back(digits[value&15]);
-  }
-  return true;
+  return native_string_image(literal,type->size,encoded);
 }
 static bool constant_initializer_image(
     a_constant_ptr value, a_type_ptr original_type, size_t offset,
@@ -2458,6 +2471,47 @@ static void emit_retained_eh_construct(
 // Export native variant-specific information after its original node.
 // The context identifies the owning tree, without overloading ordinary
 // operation discriminants or substituting a type operand for its result type.
+// Return the exact native string object, not a content-based identity.
+// Preserve the previous direct and zero-displacement address admissions.
+static a_constant_ptr expression_string_image(an_expr_node_ptr node,
+                                              std::string &encoded)
+{
+  if (node->kind != enk_constant || node->variant.constant.ptr == nullptr ||
+      node->type == nullptr) return nullptr;
+  auto constant = node->variant.constant.ptr;
+  auto type = node->type;
+  if (constant->kind == ck_string && !type->incomplete &&
+      (type->kind == tk_array || type->kind == tk_pointer)) {
+    const bool array = type->kind == tk_array;
+    auto element = object_initializer_type(array ? type->variant.array.element_type
+                                                 : type->variant.pointer.type);
+    if (element != nullptr && element->size == 1 &&
+        native_string_image(constant,array ? type->size :
+                            constant->variant.string.length,encoded))
+      return constant;
+  }
+  type = object_initializer_type(type);
+  if (constant->kind != ck_address || type == nullptr ||
+      type->kind != tk_pointer) return nullptr;
+  const auto &address = constant->variant.address;
+  if (address.kind != abk_constant || address.offset != 0 ||
+      address.one_past_the_end || address.is_object_reflection ||
+      address.subobject_path != nullptr || address.variant.constant == nullptr ||
+      address.variant.constant->kind != ck_string) return nullptr;
+  auto literal = address.variant.constant;
+  auto array = object_initializer_type(literal->type);
+  auto pointee = object_initializer_type(type->variant.pointer.type);
+  auto element = array != nullptr && array->kind == tk_array
+      ? object_initializer_type(array->variant.array.element_type) : nullptr;
+  if (array != nullptr && array->kind == tk_array && !array->incomplete &&
+      pointee != nullptr && (pointee->size == 1 ||
+                             (C_mode() && pointee->kind == tk_void)) &&
+      element != nullptr && element->size == 1 &&
+      native_string_image(literal,array->size,encoded))
+    return literal;
+  return nullptr;
+}
+
 static void emit_expression_variant(an_expr_node_ptr node, uint32_t context,
     const std::string &function, const std::string &statement,
     uint32_t owner, uint32_t position, const std::string &path)
@@ -2626,99 +2680,16 @@ static bool emit_expr_node(an_expr_node_ptr node, const std::string &function,
     }
   }
   const uint32_t type_id = emit_type(node->type, 0);
-  // Native narrow C string literal. EDG can expose ck_string either as
-  // the complete array or as an already-decayed *pointer-typed* constant.
-  // Preserve the EDG-owned bytes at the exact original expression path;
-  // never assume that a ck_address or an arbitrary pointer is a literal.
-  if (has_constant && type_id != 0 && node->type != nullptr &&
-      node->variant.constant.ptr->kind == ck_string &&
-      !node->type->incomplete &&
-      (node->type->kind == tk_array || node->type->kind == tk_pointer)) {
-    const bool array = node->type->kind == tk_array;
-    a_type_ptr element = object_initializer_type(
-        array ? node->type->variant.array.element_type
-              : node->type->variant.pointer.type);
-    if (element != nullptr && element->size == 1) {
-      const a_constant_ptr constant = node->variant.constant.ptr;
-      const size_t n = constant->variant.string.length;
-      const size_t size = array ? static_cast<size_t>(node->type->size) : n;
-      if (native_image_size_fits(size) && n <= size &&
-          constant->variant.string.value != nullptr) {
-        std::vector<uint8_t> image(size, 0);
-        std::memcpy(image.data(), constant->variant.string.value, n);
-        // The literal object includes its C NUL sentinel. For arrays,
-        // exact EDG array extent authorizes any terminal zero fill; for
-        // already-decayed pointers require the sentinel in the image.
-        if (image.back() == 0) {
-          static constexpr char digits[] = "0123456789abcdef";
-          std::string hex;
-          hex.reserve(image.size() * 2);
-          for (uint8_t byte : image) {
-            hex.push_back(digits[byte >> 4]);
-            hex.push_back(digits[byte & 15]);
-          }
-          emit_record(62, {txt(function), txt(stmt_path), txt(path),
-                           num(type_id), txt(hex)});
-          if (C_mode()) {
-            const auto id=literal_identity(constant);
-            if (id!=0) emit_record(RECORD_LITERAL_IDENTITY,
-                {num(0),txt(function),txt(stmt_path),txt(path),num(0),num(id)});
-          }
-        }
-      }
-    }
-  }
-  // The ordinary C expression puts("literal") is represented by EDG
-  // as ck_address/abk_constant of an underlying ck_string array. EDG
-  // explicitly assigns stable identity to that constant in memory.
-  // Capture only this exact direct address with zero displacement;
-  // arbitrary constant pointers and temporary/global addresses remain
-  // unsupported. Inspect canonical pointer layout but preserve original TypeId.
-  a_type_ptr literal_pointer_type=object_initializer_type(node->type);
-  if (has_constant && type_id != 0 && literal_pointer_type != nullptr &&
-      literal_pointer_type->kind == tk_pointer &&
-      node->variant.constant.ptr->kind == ck_address) {
-    const auto &address=node->variant.constant.ptr->variant.address;
-    if (address.kind == abk_constant && address.offset == 0 &&
-        !address.one_past_the_end && !address.is_object_reflection &&
-        address.subobject_path == nullptr &&
-        address.variant.constant != nullptr &&
-        address.variant.constant->kind == ck_string) {
-      a_constant_ptr original=address.variant.constant;
-      a_type_ptr array=object_initializer_type(original->type);
-      a_type_ptr pointee=object_initializer_type(
-          literal_pointer_type->variant.pointer.type);
-      a_type_ptr element=array!=nullptr && array->kind==tk_array
-          ? object_initializer_type(array->variant.array.element_type)
-          : nullptr;
-      if (array != nullptr && array->kind == tk_array &&
-          !array->incomplete && pointee != nullptr &&
-          (pointee->size == 1 || (C_mode() && pointee->kind == tk_void)) &&
-          element != nullptr &&
-          element->size == 1 &&
-          native_image_size_fits(array->size)) {
-        const size_t size=static_cast<size_t>(array->size);
-        const size_t n=original->variant.string.length;
-        if (n<=size && original->variant.string.value!=nullptr) {
-          std::vector<uint8_t> image(size,0);
-          std::memcpy(image.data(),original->variant.string.value,n);
-          if (image.back()==0) {
-            static constexpr char digits[]="0123456789abcdef";
-            std::string hex;
-            hex.reserve(size*2);
-            for (uint8_t byte:image) {
-              hex.push_back(digits[byte>>4]);
-              hex.push_back(digits[byte&15]);
-            }
-            emit_record(62,{txt(function),txt(stmt_path),txt(path),
-                            num(type_id),txt(hex)});
-            if (C_mode()) {
-              const auto id=literal_identity(original);
-              if (id!=0) emit_record(RECORD_LITERAL_IDENTITY,
-                  {num(0),txt(function),txt(stmt_path),txt(path),num(0),num(id)});
-            }
-          }
-        }
+  // Both direct and folded-address literals retain their original identity.
+  std::string literal_image;
+  if (type_id != 0) {
+    if (auto literal = expression_string_image(node,literal_image)) {
+      emit_record(62,{txt(function),txt(stmt_path),txt(path),
+                      num(type_id),txt(literal_image)});
+      if (C_mode()) {
+        const auto id=literal_identity(literal);
+        if (id!=0) emit_record(RECORD_LITERAL_IDENTITY,
+            {num(0),txt(function),txt(stmt_path),txt(path),num(0),num(id)});
       }
     }
   }
