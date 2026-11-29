@@ -183,7 +183,7 @@
     "118": 6,
     "119": 11,
     "120": 6,
-    "121": 9
+    "121": 10
   },
   "record_field_tags": {
     "1": [
@@ -982,6 +982,7 @@
       "TEXT",
       "UNSIGNED",
       "TEXT",
+      "UNSIGNED",
       "ABSENT|UNSIGNED"
     ]
   }
