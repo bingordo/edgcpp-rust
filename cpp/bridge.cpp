@@ -1069,6 +1069,29 @@ static constant_children constant_children_of(a_constant_ptr c)
   return {nullptr,false};
 }
 
+// Preserve native integer signedness and all representable 64-bit payload bits.
+static edgcpp_field native_integer_payload(a_constant_ptr c)
+{
+  if (c == nullptr || c->kind != ck_integer) return absent();
+  a_boolean overflow = FALSE;
+  if (int_constant_is_signed(c)) {
+    const auto value = value_of_integer_constant(c, &overflow);
+    if (!overflow && sizeof(value) <= sizeof(int64_t))
+      return signed_num(static_cast<int64_t>(value));
+  } else {
+    const auto value = unsigned_value_of_integer_constant(c, &overflow);
+    if (!overflow && sizeof(value) <= sizeof(uint64_t))
+      return num(static_cast<uint64_t>(value));
+  }
+  return absent();
+}
+
+static edgcpp_field expression_integer_payload(an_expr_node_ptr node)
+{
+  return node->kind == enk_constant
+      ? native_integer_payload(node->variant.constant.ptr) : absent();
+}
+
 static bool emit_initializer_constant_node(a_constant_ptr c,
     const constant_tree_owner &owner,const std::string &path,const std::string &parent)
 {
@@ -1105,16 +1128,7 @@ static bool emit_initializer_constant_node(a_constant_ptr c,
     }
   } else if (c->kind == ck_integer) {
     family=4;
-    a_boolean overflow=FALSE;
-    if (int_constant_is_signed(c)) {
-      const auto v=value_of_integer_constant(c,&overflow);
-      if (!overflow && sizeof(v)<=sizeof(int64_t))
-        payload=signed_num(static_cast<int64_t>(v));
-    } else {
-      const auto v=unsigned_value_of_integer_constant(c,&overflow);
-      if (!overflow && sizeof(v)<=sizeof(uint64_t))
-        payload=num(static_cast<uint64_t>(v));
-    }
+    payload = native_integer_payload(c);
   } else if (c->kind == ck_dynamic_init) {
     family=5;
     const auto d=c->variant.dynamic_init.ptr;
@@ -1327,19 +1341,7 @@ struct supplemental_block_walk {
       const char *raw=source_name(f->source_corresp);
       symbol=emit_symbol(f,3,raw==nullptr?"":raw);
     }
-    edgcpp_field payload=absent();
-    if (e->kind==enk_constant && e->variant.constant.ptr!=nullptr &&
-        e->variant.constant.ptr->kind==ck_integer) {
-      auto c=e->variant.constant.ptr;
-      a_boolean overflow=FALSE;
-      if (int_constant_is_signed(c)) {
-        auto v=value_of_integer_constant(c,&overflow);
-        if (!overflow && sizeof(v)<=sizeof(int64_t)) payload=signed_num(static_cast<int64_t>(v));
-      } else {
-        auto v=unsigned_value_of_integer_constant(c,&overflow);
-        if (!overflow && sizeof(v)<=sizeof(uint64_t)) payload=num(static_cast<uint64_t>(v));
-      }
-    }
+    const auto payload = expression_integer_payload(e);
     const bool block=e->kind==enk_statement;
     node(path,parent,"item",2,static_cast<unsigned>(e->kind),block?2:1,
          emit_type(e->type,0),symbol,
@@ -1526,39 +1528,43 @@ static void emit_supplemental_block(a_statement_ptr root,const supplemental_bloc
 // The native executable roots are independent of the legacy source_expr
 // fallback. Keep argument lists as ordered roots, never concatenate them
 // into a fake comma expression or manufacture a statement/function ID.
+// All expression owners use the same native symbol identity and type edges.
+// Keep the executable initializer's historical unnamed-variable spelling.
+struct expression_reference {
+  std::string name;
+  uint32_t symbol = 0;
+};
+
+static expression_reference emit_expression_reference(an_expr_node_ptr node,
+                                                     bool initializer_exec = false)
+{
+  expression_reference ref;
+  if (node->kind == enk_variable && node->variant.variable.ptr != nullptr) {
+    auto var = node->variant.variable.ptr;
+    ref.name = initializer_exec && source_name(var->source_corresp) == nullptr
+        ? "<initialized>" : declaration_name(var->source_corresp, false);
+    ref.symbol = emit_symbol(var, 2, ref.name);
+    emit_variable_type(var);
+  } else if (node->kind == enk_routine && node->variant.routine.ptr != nullptr) {
+    auto routine = node->variant.routine.ptr;
+    ref.name = declaration_name(routine->source_corresp, true, true);
+    ref.symbol = emit_symbol(routine, 1, ref.name);
+    emit_routine_type(routine);
+  } else if (node->kind == enk_field && node->variant.field.ptr != nullptr) {
+    auto field = node->variant.field.ptr;
+    const char *name = source_name(field->source_corresp);
+    if (name != nullptr) ref.name = name;
+    ref.symbol = emit_symbol(field, 3, ref.name);
+  }
+  return ref;
+}
+
 static bool emit_initializer_exec_node(an_expr_node_ptr e,
     const constant_tree_owner &owner,const std::string &nested,
     const std::string &path,const std::string &parent)
 {
-  uint32_t symbol=0;
-  if (e->kind==enk_variable && e->variant.variable.ptr!=nullptr) {
-    auto v=e->variant.variable.ptr;
-    const char *raw=source_name(v->source_corresp);
-    symbol=emit_symbol(v,2,raw==nullptr ? "<initialized>" :
-        declaration_name(v->source_corresp,false));
-    emit_variable_type(v);
-  } else if (e->kind==enk_routine && e->variant.routine.ptr!=nullptr) {
-    auto r=e->variant.routine.ptr;
-    symbol=emit_symbol(r,1,declaration_name(r->source_corresp,true,true));
-    emit_routine_type(r);
-  } else if (e->kind==enk_field && e->variant.field.ptr!=nullptr) {
-    auto f=e->variant.field.ptr;
-    const char *raw=source_name(f->source_corresp);
-    symbol=emit_symbol(f,3,raw==nullptr ? "" : raw);
-  }
-  edgcpp_field integer=absent();
-  if (e->kind==enk_constant && e->variant.constant.ptr!=nullptr &&
-      e->variant.constant.ptr->kind==ck_integer) {
-    auto c=e->variant.constant.ptr;
-    a_boolean overflow=FALSE;
-    if (int_constant_is_signed(c)) {
-      auto v=value_of_integer_constant(c,&overflow);
-      if (!overflow && sizeof(v)<=sizeof(int64_t)) integer=signed_num(static_cast<int64_t>(v));
-    } else {
-      auto v=unsigned_value_of_integer_constant(c,&overflow);
-      if (!overflow && sizeof(v)<=sizeof(uint64_t)) integer=num(static_cast<uint64_t>(v));
-    }
-  }
+  const uint32_t symbol = emit_expression_reference(e, true).symbol;
+  const auto integer = expression_integer_payload(e);
   const auto children=children_of(e);
   std::size_t operand_count=0;
   if (!native_list_count(children.first,[&](an_expr_node_ptr x){
@@ -2466,6 +2472,12 @@ static void emit_expression_variant(an_expr_node_ptr node, uint32_t context,
   uint32_t variant = 0;
   edgcpp_field payload = absent();
   switch (node->kind) {
+    case enk_constant:
+      // Record 107 uses an unsigned wire carrier; variant 8 marks signed bits.
+      payload = expression_integer_payload(node);
+      variant = payload.tag == WIRE_SIGNED ? 8 : 7;
+      if (payload.tag == WIRE_SIGNED) payload.tag = WIRE_UNSIGNED;
+      break;
     case enk_builtin_operation:
       variant = 1;
       payload = num(static_cast<unsigned>(node->variant.builtin_operation.kind));
@@ -2577,50 +2589,18 @@ static bool emit_expr_node(an_expr_node_ptr node, const std::string &function,
       static_cast<unsigned>(node->variant.operation.kind) : 0;
   const unsigned ty = node->type == nullptr ? 0 :
       static_cast<unsigned>(node->type->kind);
-  std::string referenced;
-  uint32_t symbol = 0;
-  if (node->kind == enk_variable && node->variant.variable.ptr != nullptr) {
-    referenced = declaration_name(node->variant.variable.ptr->source_corresp, false);
-    symbol = emit_symbol(node->variant.variable.ptr, 2, referenced);
-    emit_variable_type(node->variant.variable.ptr);
-  } else if (node->kind == enk_routine && node->variant.routine.ptr != nullptr) {
-    referenced = declaration_name(node->variant.routine.ptr->source_corresp, true, true);
-    symbol = emit_symbol(node->variant.routine.ptr, 1, referenced);
-    emit_routine_type(node->variant.routine.ptr);
-  } else if (node->kind == enk_field && node->variant.field.ptr != nullptr) {
-    const char *field = source_name(node->variant.field.ptr->source_corresp);
-    if (field != nullptr) referenced = field;
-    symbol = emit_symbol(node->variant.field.ptr, 3, referenced);
-  }
+  const auto reference = emit_expression_reference(node);
+  const auto &referenced = reference.name;
+  const uint32_t symbol = reference.symbol;
   // Report target type layout only when EDG has a complete nonzero-sized type.
   const bool layout_known = node->type != nullptr &&
                              !node->type->incomplete && node->type->size != 0;
   const bool has_constant = node->kind == enk_constant &&
       node->variant.constant.ptr != nullptr;
-  bool has_integer = false;
-  int64_t integer_value = 0;
-  if (node->kind == enk_constant && node->variant.constant.ptr != nullptr &&
-      node->variant.constant.ptr->kind == ck_integer) {
-    a_constant_ptr constant = node->variant.constant.ptr;
-    a_boolean overflow = FALSE;
-    if (int_constant_is_signed(constant)) {
-      a_host_large_integer value = value_of_integer_constant(constant, &overflow);
-      if (!overflow && sizeof(value) <= sizeof(int64_t)) {
-        integer_value = static_cast<int64_t>(value);
-        has_integer = true;
-      }
-    } else {
-      a_host_large_unsigned value =
-          unsigned_value_of_integer_constant(constant, &overflow);
-      if (!overflow && sizeof(value) <= sizeof(uint64_t)) {
-        // Carry the full 64-bit bit pattern of unsigned C constants.
-        // The Rust wire value is a signed i64 carrier, not the C type.
-        uint64_t bits = static_cast<uint64_t>(value);
-        std::memcpy(&integer_value, &bits, sizeof(bits));
-        has_integer = true;
-      }
-    }
-  }
+  auto integer = expression_integer_payload(node);
+  // The ordinary expression schema historically uses an i64 bit carrier.
+  // Preserve its tag and all 64 bits without narrowing unsigned constants.
+  if (integer.tag == WIRE_UNSIGNED) integer.tag = WIRE_SIGNED;
   a_type_ptr related_type = nullptr;
   unsigned relationship = 0; // 1=pointee, 2=element, 3=return
   if (node->type != nullptr) {
@@ -2782,7 +2762,7 @@ static bool emit_expr_node(an_expr_node_ptr node, const std::string &function,
                   layout_known ? num(node->type->size) : absent(),
                   layout_known ? num(node->type->alignment) : absent(),
                   has_constant ? num(node->variant.constant.ptr->kind) : absent(),
-                  has_integer ? signed_num(integer_value) : absent(),
+                  integer,
                   relationship ? num(relationship) : absent(),
                   related_type ? num(related_type->kind) : absent(),
                   type_id ? num(type_id) : absent(),
@@ -2930,20 +2910,7 @@ static bool emit_control_expr_node(an_expr_node_ptr node, const std::string &fun
                               const std::string &statement, unsigned role,
                               const std::string &path, const std::string &parent)
 {
-  uint32_t symbol = 0;
-  if (node->kind == enk_variable && node->variant.variable.ptr != nullptr) {
-    a_variable_ptr var = node->variant.variable.ptr;
-    symbol = emit_symbol(var, 2, declaration_name(var->source_corresp, false));
-    emit_variable_type(var);
-  } else if (node->kind == enk_routine && node->variant.routine.ptr != nullptr) {
-    a_routine_ptr routine = node->variant.routine.ptr;
-    symbol = emit_symbol(routine, 1, declaration_name(routine->source_corresp, true, true));
-    emit_routine_type(routine);
-  } else if (node->kind == enk_field && node->variant.field.ptr != nullptr) {
-    a_field_ptr field = node->variant.field.ptr;
-    const char *name = source_name(field->source_corresp);
-    symbol = emit_symbol(field, 3, name == nullptr ? "" : name);
-  }
+  const uint32_t symbol = emit_expression_reference(node).symbol;
   const uint32_t type_id = emit_type(node->type, 0);
   emit_expression_source(function, statement, role, path, node->position);
   emit_record(27, {txt(function), txt(statement), num(role), txt(path),
@@ -3965,18 +3932,7 @@ static bool emit_initializer_expr_node(an_expr_node_ptr expr, uint32_t owner,
                                   const std::string &parent,
                                   bool constructor, uint32_t position)
 {
-  uint32_t symbol = 0;
-  if (expr->kind == enk_variable && expr->variant.variable.ptr != nullptr) {
-    auto ptr = expr->variant.variable.ptr;
-    symbol = emit_symbol(ptr, 2, declaration_name(ptr->source_corresp, false));
-  } else if (expr->kind == enk_routine && expr->variant.routine.ptr != nullptr) {
-    auto ptr = expr->variant.routine.ptr;
-    symbol = emit_symbol(ptr, 1, declaration_name(ptr->source_corresp, true, true));
-  } else if (expr->kind == enk_field && expr->variant.field.ptr != nullptr) {
-    auto ptr = expr->variant.field.ptr;
-    const char *name = source_name(ptr->source_corresp);
-    symbol = emit_symbol(ptr, 3, name == nullptr ? "" : name);
-  }
+  const uint32_t symbol = emit_expression_reference(expr).symbol;
   uint32_t type_id = emit_type(expr->type, 0);
   if (constructor) {
     emit_record(23, {num(owner), num(position), txt(path),
@@ -5115,6 +5071,7 @@ extern "C" unsigned edgcpp_codegen_kind(unsigned category, unsigned value)
         value == static_cast<unsigned>(enk_lambda) ||
         value == static_cast<unsigned>(enk_initializer)) return 5;
     if (value == static_cast<unsigned>(enk_c11_generic)) return 6;
+    if (value == static_cast<unsigned>(enk_constant)) return 7;
   }
   return 0;
 }
