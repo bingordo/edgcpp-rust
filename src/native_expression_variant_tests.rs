@@ -720,3 +720,51 @@ fn constructor_exec_witness_checks_duplicate_keys_even_when_first_proof_matches(
     );
     assert!(validate_initializer_exec_trees(&duplicate).is_err());
 }
+
+#[test]
+fn integer_payloads_keep_full_width_and_owner_identity() {
+    let mut state=statement();
+    let kind=native_variant_kind(7);
+    state.il.expressions[0].kind=kind;
+    let mut wide=num(0);
+    wide.value=u64::MAX;
+    let mut fields=statement_fields(8,wide);
+    fields[6]=num(kind);
+    send(&mut state,fields);
+    state.il.control_expressions.push(ControlExpression{
+        function:"f".into(),statement_path:"s".into(),role:1,path:"0".into(),
+        parent:None,kind,operator:None,type_id:None,symbol_id:None,
+    });
+    send(&mut state,[num(1),text("f"),text("s"),absent(),num(1),text("0"),num(kind),num(7),wide]);
+    state.il.initializer_expressions.push(InitializerExpression{
+        owner:SymbolId(9),path:"0".into(),parent:None,kind,
+        operator:None,type_id:None,symbol_id:None,
+    });
+    send(&mut state,[num(2),absent(),absent(),num(9),num(0),text("0"),num(kind),num(7),num(0)]);
+    state.il.constructor_initializer_expressions.push(ConstructorInitializerExpression{
+        routine:SymbolId(9),position:0,path:"0".into(),parent:None,kind,
+        operator:None,type_id:None,symbol_id:None,
+    });
+    send(&mut state,[num(3),absent(),absent(),num(9),num(0),text("0"),num(kind),num(7),absent()]);
+    assert!(!state.malformed);
+    let expected=[
+        NativeExpressionPayload::ConstantInteger{bits:Some(u64::MAX),signed:true},
+        NativeExpressionPayload::ConstantInteger{bits:Some(u64::MAX),signed:false},
+        NativeExpressionPayload::ConstantInteger{bits:Some(0),signed:false},
+        NativeExpressionPayload::ConstantInteger{bits:None,signed:false},
+    ];
+    for (record,payload) in state.il.native_expression_variants.iter().zip(expected) {
+        assert_eq!(record.payload,payload);
+    }
+    validate_native_expression_variant_coverage(&state.il).unwrap();
+    for index in 0..4 {
+        let mut missing=state.il.clone();
+        missing.native_expression_variants.remove(index);
+        assert!(validate_native_expression_variant_coverage(&missing).is_err());
+    }
+    let mut malformed=statement();
+    malformed.il.expressions[0].kind=kind;
+    fields[8]=absent();
+    send(&mut malformed,fields);
+    assert!(malformed.malformed);
+}
