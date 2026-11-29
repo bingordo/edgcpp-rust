@@ -1039,6 +1039,8 @@ pub enum NativeExpressionPayload {
     DynamicInitializer { kind:u32, flags:u32 },
     /// Zero-based direct operand ordinal of the selected C11 generic arm.
     GenericSelectedOperand(u32),
+    /// Exact integer bits when representable; None is not evidence of zero.
+    ConstantInteger { bits:Option<u64>, signed:bool },
 }
 
 /// A variant-specific fact attached to exactly one original expression.
@@ -2092,6 +2094,12 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
                 6=>{
                     let Some(ordinal)=n(8).filter(|v|*v>0) else {return;};
                     NativeExpressionPayload::GenericSelectedOperand(ordinal)
+                }
+                7|8=>{
+                    let bits=fields[8].unsigned();
+                    if (fields[8].present() && bits.is_none()) ||
+                       (variant==8 && bits.is_none()) {return;}
+                    NativeExpressionPayload::ConstantInteger {bits,signed:variant==8}
                 }
                 _=>return,
             };
@@ -4620,6 +4628,10 @@ fn validate_native_expression_variant_coverage(il:&Il)->Result<(),Error> {
             NativeExpressionPayload::TypeOperand(_)=>3,
             NativeExpressionPayload::SizeOrAlignmentType(_)=>4,
             NativeExpressionPayload::DynamicInitializer{..}=>5,
+            NativeExpressionPayload::ConstantInteger{bits,signed}=>{
+                if signed && bits.is_none() {return Err(Error::MalformedCallback);}
+                7
+            }
             NativeExpressionPayload::GenericSelectedOperand(ordinal)=>{
                 if ordinal==0 {return Err(Error::MalformedCallback);}
                 let child=(record.owner.clone(),format!("{}.{}",record.path,ordinal));
