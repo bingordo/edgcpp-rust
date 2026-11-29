@@ -1526,26 +1526,42 @@ static void emit_supplemental_block(a_statement_ptr root,const supplemental_bloc
 // The native executable roots are independent of the legacy source_expr
 // fallback. Keep argument lists as ordered roots, never concatenate them
 // into a fake comma expression or manufacture a statement/function ID.
+// All expression owners use the same native symbol identity and type edges.
+// Keep the executable initializer's historical unnamed-variable spelling.
+struct expression_reference {
+  std::string name;
+  uint32_t symbol = 0;
+};
+
+static expression_reference emit_expression_reference(an_expr_node_ptr node,
+                                                     bool initializer_exec = false)
+{
+  expression_reference ref;
+  if (node->kind == enk_variable && node->variant.variable.ptr != nullptr) {
+    auto var = node->variant.variable.ptr;
+    ref.name = initializer_exec && source_name(var->source_corresp) == nullptr
+        ? "<initialized>" : declaration_name(var->source_corresp, false);
+    ref.symbol = emit_symbol(var, 2, ref.name);
+    emit_variable_type(var);
+  } else if (node->kind == enk_routine && node->variant.routine.ptr != nullptr) {
+    auto routine = node->variant.routine.ptr;
+    ref.name = declaration_name(routine->source_corresp, true, true);
+    ref.symbol = emit_symbol(routine, 1, ref.name);
+    emit_routine_type(routine);
+  } else if (node->kind == enk_field && node->variant.field.ptr != nullptr) {
+    auto field = node->variant.field.ptr;
+    const char *name = source_name(field->source_corresp);
+    if (name != nullptr) ref.name = name;
+    ref.symbol = emit_symbol(field, 3, ref.name);
+  }
+  return ref;
+}
+
 static bool emit_initializer_exec_node(an_expr_node_ptr e,
     const constant_tree_owner &owner,const std::string &nested,
     const std::string &path,const std::string &parent)
 {
-  uint32_t symbol=0;
-  if (e->kind==enk_variable && e->variant.variable.ptr!=nullptr) {
-    auto v=e->variant.variable.ptr;
-    const char *raw=source_name(v->source_corresp);
-    symbol=emit_symbol(v,2,raw==nullptr ? "<initialized>" :
-        declaration_name(v->source_corresp,false));
-    emit_variable_type(v);
-  } else if (e->kind==enk_routine && e->variant.routine.ptr!=nullptr) {
-    auto r=e->variant.routine.ptr;
-    symbol=emit_symbol(r,1,declaration_name(r->source_corresp,true,true));
-    emit_routine_type(r);
-  } else if (e->kind==enk_field && e->variant.field.ptr!=nullptr) {
-    auto f=e->variant.field.ptr;
-    const char *raw=source_name(f->source_corresp);
-    symbol=emit_symbol(f,3,raw==nullptr ? "" : raw);
-  }
+  const uint32_t symbol = emit_expression_reference(e, true).symbol;
   edgcpp_field integer=absent();
   if (e->kind==enk_constant && e->variant.constant.ptr!=nullptr &&
       e->variant.constant.ptr->kind==ck_integer) {
@@ -2577,21 +2593,9 @@ static bool emit_expr_node(an_expr_node_ptr node, const std::string &function,
       static_cast<unsigned>(node->variant.operation.kind) : 0;
   const unsigned ty = node->type == nullptr ? 0 :
       static_cast<unsigned>(node->type->kind);
-  std::string referenced;
-  uint32_t symbol = 0;
-  if (node->kind == enk_variable && node->variant.variable.ptr != nullptr) {
-    referenced = declaration_name(node->variant.variable.ptr->source_corresp, false);
-    symbol = emit_symbol(node->variant.variable.ptr, 2, referenced);
-    emit_variable_type(node->variant.variable.ptr);
-  } else if (node->kind == enk_routine && node->variant.routine.ptr != nullptr) {
-    referenced = declaration_name(node->variant.routine.ptr->source_corresp, true, true);
-    symbol = emit_symbol(node->variant.routine.ptr, 1, referenced);
-    emit_routine_type(node->variant.routine.ptr);
-  } else if (node->kind == enk_field && node->variant.field.ptr != nullptr) {
-    const char *field = source_name(node->variant.field.ptr->source_corresp);
-    if (field != nullptr) referenced = field;
-    symbol = emit_symbol(node->variant.field.ptr, 3, referenced);
-  }
+  const auto reference = emit_expression_reference(node);
+  const auto &referenced = reference.name;
+  const uint32_t symbol = reference.symbol;
   // Report target type layout only when EDG has a complete nonzero-sized type.
   const bool layout_known = node->type != nullptr &&
                              !node->type->incomplete && node->type->size != 0;
@@ -2930,20 +2934,7 @@ static bool emit_control_expr_node(an_expr_node_ptr node, const std::string &fun
                               const std::string &statement, unsigned role,
                               const std::string &path, const std::string &parent)
 {
-  uint32_t symbol = 0;
-  if (node->kind == enk_variable && node->variant.variable.ptr != nullptr) {
-    a_variable_ptr var = node->variant.variable.ptr;
-    symbol = emit_symbol(var, 2, declaration_name(var->source_corresp, false));
-    emit_variable_type(var);
-  } else if (node->kind == enk_routine && node->variant.routine.ptr != nullptr) {
-    a_routine_ptr routine = node->variant.routine.ptr;
-    symbol = emit_symbol(routine, 1, declaration_name(routine->source_corresp, true, true));
-    emit_routine_type(routine);
-  } else if (node->kind == enk_field && node->variant.field.ptr != nullptr) {
-    a_field_ptr field = node->variant.field.ptr;
-    const char *name = source_name(field->source_corresp);
-    symbol = emit_symbol(field, 3, name == nullptr ? "" : name);
-  }
+  const uint32_t symbol = emit_expression_reference(node).symbol;
   const uint32_t type_id = emit_type(node->type, 0);
   emit_expression_source(function, statement, role, path, node->position);
   emit_record(27, {txt(function), txt(statement), num(role), txt(path),
@@ -3965,18 +3956,7 @@ static bool emit_initializer_expr_node(an_expr_node_ptr expr, uint32_t owner,
                                   const std::string &parent,
                                   bool constructor, uint32_t position)
 {
-  uint32_t symbol = 0;
-  if (expr->kind == enk_variable && expr->variant.variable.ptr != nullptr) {
-    auto ptr = expr->variant.variable.ptr;
-    symbol = emit_symbol(ptr, 2, declaration_name(ptr->source_corresp, false));
-  } else if (expr->kind == enk_routine && expr->variant.routine.ptr != nullptr) {
-    auto ptr = expr->variant.routine.ptr;
-    symbol = emit_symbol(ptr, 1, declaration_name(ptr->source_corresp, true, true));
-  } else if (expr->kind == enk_field && expr->variant.field.ptr != nullptr) {
-    auto ptr = expr->variant.field.ptr;
-    const char *name = source_name(ptr->source_corresp);
-    symbol = emit_symbol(ptr, 3, name == nullptr ? "" : name);
-  }
+  const uint32_t symbol = emit_expression_reference(expr).symbol;
   uint32_t type_id = emit_type(expr->type, 0);
   if (constructor) {
     emit_record(23, {num(owner), num(position), txt(path),
