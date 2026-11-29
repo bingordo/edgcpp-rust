@@ -2330,7 +2330,7 @@ static uint32_t emit_variable_type(a_variable_ptr var);
 static uint32_t emit_routine_type(a_routine_ptr routine);
 static void emit_statements(a_statement_ptr head, const std::string &function,
                             const std::string &parent, const std::string &edge,
-                            unsigned depth, bool single = false);
+                            bool single = false);
 
 // A bounded structural snapshot of function statement trees. The path is
 // sequence-indexed, so parents can be recovered without exporting IL pointers.
@@ -2876,8 +2876,7 @@ static bool emit_expr_node(an_expr_node_ptr node, const std::string &function,
   if (node->kind == enk_statement) {
     std::string edge = "gnu" + path;
     for (char &c : edge) if (c == '.') c = '_';
-    emit_statements(node->variant.statement, function, stmt_path, edge,
-                    1, true);
+    emit_statements(node->variant.statement, function, stmt_path, edge, true);
   }
   const auto children = children_of(node);
   // Count independently of emitted operands so a missing tail fails closed.
@@ -2903,7 +2902,7 @@ static bool emit_expr_node(an_expr_node_ptr node, const std::string &function,
 // node schemas and native operand-count witnesses.
 static void emit_expr(an_expr_node_ptr root, const std::string &function,
                       const std::string &stmt_path, const std::string &path,
-                      const std::string &parent, unsigned /*depth*/)
+                      const std::string &parent)
 {
   if (root == nullptr || current_callback == nullptr) return;
   if (!edg_bridge::walk_expression_tree(root,path,parent,
@@ -2953,8 +2952,7 @@ static bool emit_control_expr_node(an_expr_node_ptr node, const std::string &fun
 
 static void emit_control_expr(an_expr_node_ptr root, const std::string &function,
                               const std::string &statement, unsigned role,
-                              const std::string &path, const std::string &parent,
-                              unsigned /*depth*/)
+                              const std::string &path, const std::string &parent)
 {
   if (root == nullptr || current_callback == nullptr) return;
   if (!edg_bridge::walk_expression_tree(root,path,parent,
@@ -3429,7 +3427,7 @@ static void emit_function_locals(a_scope_ptr body, uint32_t routine,
 
 static void emit_statements(a_statement_ptr head, const std::string &function,
                             const std::string &root_parent, const std::string &edge,
-                            unsigned /*depth*/, bool single)
+                            bool single)
 {
   if (current_callback == nullptr) return;
   // Expression-owned statements can re-enter this traversal. Track active
@@ -3476,7 +3474,7 @@ static void emit_statements(a_statement_ptr head, const std::string &function,
     if (task.kind == TaskKind::Increment) {
       a_for_loop_ptr info = stmt->variant.for_loop.extra_info;
       const std::string &path = task.parent;
-      emit_control_expr(info->increment, function, path, 1, "0", "", 0);
+      emit_control_expr(info->increment, function, path, 1, "0", "");
       // Preserve the original role-1 snapshot and synthetic executable
       // increment, in the same event order after the initializer subtree.
       if (info->increment != nullptr) {
@@ -3486,7 +3484,7 @@ static void emit_statements(a_statement_ptr head, const std::string &function,
         emit_record(26, {txt(function), txt(increment_path), num(0)});
         emit_record(RECORD_NATIVE_CONTROL_ROOT_ADMISSION,
                     {txt(function), txt(increment_path), num(0)});
-        emit_expr(info->increment, function, increment_path, "0", "", 0);
+        emit_expr(info->increment, function, increment_path, "0", "");
       }
       continue;
     }
@@ -3553,7 +3551,7 @@ static void emit_statements(a_statement_ptr head, const std::string &function,
                          num(dim->original_dimension != nullptr ? 1 : 0)});
       }
       if (has_expr && stmt->expr == nullptr) {
-        emit_expr(dim->dimension_expr, function, path, "0", "", 0);
+        emit_expr(dim->dimension_expr, function, path, "0", "");
       }
     } else if (stmt->kind == stmk_vla_decl &&
                !stmt->variant.vla.is_typedef_decl &&
@@ -3736,13 +3734,13 @@ static void emit_statements(a_statement_ptr head, const std::string &function,
           init->variant.expression != nullptr) {
         // Role 4 identifies the initializer tree of this statement.
         emit_control_expr(init->variant.expression, function, path, 4,
-                          "0", "", 0);
+                          "0", "");
         // The existing control snapshot does not include constant payloads.
         // Also retain a primary expression for plain initializer statements,
         // enabling checked i64 local initialization in the reference backend.
         if ((stmt->kind == stmk_init ||
              stmt->kind == stmk_stmt_expr_result) && stmt->expr == nullptr)
-          emit_expr(init->variant.expression, function, path, "0", "", 0);
+          emit_expr(init->variant.expression, function, path, "0", "");
       }
     }
     if ((stmt->kind == stmk_goto || stmt->kind == stmk_label) &&
@@ -3820,7 +3818,7 @@ static void emit_statements(a_statement_ptr head, const std::string &function,
     emit_record(RECORD_NATIVE_CONTROL_ROOT_ADMISSION,
                 {txt(function),txt(path),num(control_root_mask)});
     if (stmt->expr != nullptr) {
-      emit_expr(stmt->expr, function, path, "0", "", 0);
+      emit_expr(stmt->expr, function, path, "0", "");
     }
     // LIFO scheduling reverses enqueue order, preserving the original
     // native preorder and the witnesses for empty branch/list roots.
@@ -3862,8 +3860,8 @@ static void emit_statements(a_statement_ptr head, const std::string &function,
         if (info->iterator_scope != nullptr) {
           scope_statement_paths.emplace(info->iterator_scope, path);
         }
-        emit_control_expr(info->ne_call_expr, function, path, 2, "0", "", 0);
-        emit_control_expr(info->incr_call_expr, function, path, 3, "0", "", 0);
+        emit_control_expr(info->ne_call_expr, function, path, 2, "0", "");
+        emit_control_expr(info->incr_call_expr, function, path, 3, "0", "");
       }
       queue_list(stmt->variant.range_based_for_loop.statement, path, "body", true);
       queue_list(info != nullptr ? info->initialization : nullptr, path, "init", true);
@@ -3980,7 +3978,7 @@ static bool emit_initializer_expr_node(an_expr_node_ptr expr, uint32_t owner,
 
 static void emit_initializer_expr(an_expr_node_ptr expr, uint32_t owner,
                                   const std::string &path,
-                                  const std::string &parent, unsigned /*depth*/,
+                                  const std::string &parent,
                                   bool constructor = false, uint32_t position = 0)
 {
   if (expr == nullptr) return;
@@ -4314,8 +4312,7 @@ static void collect_scope_contents(a_scope_ptr scope,const std::string &prefix)
                         {num(routine_symbol),num(init_position),
                          num(init_expr != nullptr ? 1 : 0)});
             if (init_expr != nullptr) {
-              emit_initializer_expr(init_expr, routine_symbol, "0", "",
-                                    0, true, init_position);
+              emit_initializer_expr(init_expr, routine_symbol, "0", "", true, init_position);
             }
 
           }
@@ -4342,7 +4339,7 @@ static void collect_scope_contents(a_scope_ptr scope,const std::string &prefix)
                            absent() : num(body_region->second),
                        static_region == current_lifetime_ids.end() ?
                            absent() : num(static_region->second)});
-          emit_statements(body->assoc_block, name, "", "", 0);
+          emit_statements(body->assoc_block, name, "", "");
           emit_function_locals(body, routine_symbol, r, name);
           current_lifetime_ids.clear();
           current_dynamic_init_ids.clear();
@@ -4625,7 +4622,7 @@ static void collect_scope_contents(a_scope_ptr scope,const std::string &prefix)
                          expr != nullptr ? num(static_cast<unsigned>(expr->kind)) : absent(),
                          expr != nullptr && expr->kind == enk_operation ?
                              num(static_cast<unsigned>(expr->variant.operation.kind)) : absent()});
-        if (expr != nullptr) emit_initializer_expr(expr, symbol_id, "0", "", 0);
+        if (expr != nullptr) emit_initializer_expr(expr, symbol_id, "0", "");
       }
       emit_record(2, {txt(name)}, 0);
     }
