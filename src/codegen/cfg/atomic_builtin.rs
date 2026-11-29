@@ -101,7 +101,7 @@ fn source_pointee(
 pub(super) fn lower(
     graph:&Graph,name:&str,args:&[ExpressionId],
     params:&SymbolSlots<crate::SymbolId>,locals:&SymbolSlots<&crate::LocalVariable>,il:&Il,
-    catalog:&HashMap<crate::SymbolId,CallDeclaration>,
+    catalog:&LoweringCatalog<'_>,
 ) -> Result<Expr,CodegenError> {
     use crate::memory_order::{AtomicOperation,validate_compare_exchange};
     let arg=|i:usize| -> Result<ExpressionId,CodegenError> {
