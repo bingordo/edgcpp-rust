@@ -1818,7 +1818,7 @@ static void emit_expression_string_image(
   emit_record(121,{num(context),context<2 ? txt(function) : absent(),
       context<2 ? txt(statement) : absent(),context>=2 ? num(owner) : absent(),
       num(position),txt(path),num(type_id),txt(encoded),
-      identity ? num(identity) : absent()});
+      num(static_cast<unsigned>(node->kind)),identity ? num(identity) : absent()});
   if (context==0) {
     emit_record(62,{txt(function),txt(statement),txt(path),num(type_id),txt(encoded)});
     if (identity!=0) emit_record(RECORD_LITERAL_IDENTITY,
