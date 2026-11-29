@@ -171,7 +171,10 @@ fn generic_selected_operand_requires_original_direct_value_child() {
     child.path="0.2".into();
     child.parent=Some("0".into());
     child.kind=(0..4096).find(|&k|graph::native_expression_kind(k)==1).unwrap();
+    let child_kind=child.kind;
     state.il.expressions.push(child);
+    send(&mut state,[num(0),text("f"),text("s"),absent(),num(0),text("0.2"),num(child_kind),num(7),num(42)]);
+    assert!(!state.malformed);
     validate_native_expression_variant_coverage(&state.il).unwrap();
     let mut detached=state.il.clone();
     detached.expressions[1].parent=None;
