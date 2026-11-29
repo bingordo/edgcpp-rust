@@ -2913,10 +2913,9 @@ static bool emit_expr_node(an_expr_node_ptr node, const std::string &function,
 // node schemas and native operand-count witnesses.
 static void emit_expr(an_expr_node_ptr root, const std::string &function,
                       const std::string &stmt_path, const std::string &path,
-                      const std::string &parent, unsigned depth)
+                      const std::string &parent, unsigned /*depth*/)
 {
   if (root == nullptr || current_callback == nullptr) return;
-  if (depth > 64) { report_incomplete_snapshot(); return; }
   if (!edg_bridge::walk_expression_tree(root,path,parent,
       children_of, [](an_expr_node_ptr n) { return n->next; },
       [&](an_expr_node_ptr n, const std::string &p, const std::string &owner) {
@@ -2978,10 +2977,9 @@ static bool emit_control_expr_node(an_expr_node_ptr node, const std::string &fun
 static void emit_control_expr(an_expr_node_ptr root, const std::string &function,
                               const std::string &statement, unsigned role,
                               const std::string &path, const std::string &parent,
-                              unsigned depth)
+                              unsigned /*depth*/)
 {
   if (root == nullptr || current_callback == nullptr) return;
-  if (depth > 64) { report_incomplete_snapshot(); return; }
   if (!edg_bridge::walk_expression_tree(root,path,parent,
       children_of, [](an_expr_node_ptr n) { return n->next; },
       [&](an_expr_node_ptr n, const std::string &p, const std::string &owner) {
@@ -3454,22 +3452,13 @@ static void emit_function_locals(a_scope_ptr body, uint32_t routine,
 
 static void emit_statements(a_statement_ptr head, const std::string &function,
                             const std::string &root_parent, const std::string &edge,
-                            unsigned depth, bool single)
+                            unsigned /*depth*/, bool single)
 {
   if (current_callback == nullptr) return;
-  // Ordinary statement nesting is iterative. Expression-owned statement
-  // subtrees can still re-enter this function through emit_expr; bound
-  // that distinct recursive transition until expression traversal is unified.
-  static thread_local unsigned reentries = 0;
-  if (depth > 64 || reentries >= 64) {
-    report_incomplete_snapshot();
-    return;
-  }
-  struct ReentryGuard {
-    unsigned &count;
-    explicit ReentryGuard(unsigned &n) : count(n) { ++count; }
-    ~ReentryGuard() { --count; }
-  } guard(reentries);
+  // Expression-owned statements can re-enter this traversal. Track active
+  // ancestors across those calls rather than imposing a recursion limit.
+  static thread_local std::unordered_set<a_statement_ptr> ancestors;
+  edg_bridge::active_ancestor_frame<a_statement_ptr> active(ancestors);
 
   enum class TaskKind { List, Statement, Leave, Increment };
   struct Task {
@@ -3481,7 +3470,6 @@ static void emit_statements(a_statement_ptr head, const std::string &function,
     bool single;
   };
   std::vector<Task> pending;
-  std::unordered_set<a_statement_ptr> active;
   auto queue_list = [&](a_statement_ptr first, const std::string &owner,
                         const std::string &role, bool one) {
     pending.push_back({TaskKind::List, first, owner, role, 0, one});
@@ -3492,7 +3480,7 @@ static void emit_statements(a_statement_ptr head, const std::string &function,
     pending.pop_back();
     a_statement_ptr stmt = task.stmt;
     if (task.kind == TaskKind::Leave) {
-      active.erase(stmt);
+      active.leave(stmt);
       continue;
     }
     if (task.kind == TaskKind::List) {
@@ -3525,7 +3513,7 @@ static void emit_statements(a_statement_ptr head, const std::string &function,
       }
       continue;
     }
-    if (!active.insert(stmt).second) {
+    if (!active.enter(stmt)) {
       report_incomplete_snapshot();
       return;
     }
@@ -4026,11 +4014,10 @@ static bool emit_initializer_expr_node(an_expr_node_ptr expr, uint32_t owner,
 
 static void emit_initializer_expr(an_expr_node_ptr expr, uint32_t owner,
                                   const std::string &path,
-                                  const std::string &parent, unsigned depth,
+                                  const std::string &parent, unsigned /*depth*/,
                                   bool constructor = false, uint32_t position = 0)
 {
   if (expr == nullptr) return;
-  if (depth > 64) { report_incomplete_snapshot(); return; }
   if (!edg_bridge::walk_expression_tree(expr,path,parent,
       children_of,[](an_expr_node_ptr n) { return n->next; },
       [&](an_expr_node_ptr n,const std::string &p,const std::string &owner_path) {
