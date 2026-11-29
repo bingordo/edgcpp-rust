@@ -1900,6 +1900,7 @@ static bool write_initializer_leaf(a_constant_ptr value,a_type_ptr type,
   if (value->kind == ck_address &&
       (type->kind == tk_pointer || explicit_pointer_to_word)) {
     const auto &address = value->variant.address;
+    std::fprintf(stderr, "OFFSET_AUDIT kind=%u offset=%lld past=%u path=%u reflection=%u\n", static_cast<unsigned>(address.kind), static_cast<long long>(address.offset), static_cast<unsigned>(address.one_past_the_end), address.subobject_path != nullptr ? 1u : 0u, address.is_object_reflection ? 1u : 0u);
     if (type->size != 8 || relocations == nullptr ||
         (explicit_pointer_to_word &&
          address.kind!=abk_constant && address.kind!=abk_routine &&
@@ -1937,6 +1938,7 @@ static bool write_initializer_leaf(a_constant_ptr value,a_type_ptr type,
       const a_type_ptr pointer_type=object_initializer_type(type);
       const a_type_ptr pointee=pointer_type!=nullptr && pointer_type->kind==tk_pointer
           ? object_initializer_type(pointer_type->variant.pointer.type) : nullptr;
+      std::fprintf(stderr, "OFFSET_AUDIT literal size=%llu pointee_equal=%u\n", array ? static_cast<unsigned long long>(array->size) : 0ULL, array && pointee==object_initializer_type(array->variant.array.element_type) ? 1u : 0u);
       if (array==nullptr || array->kind!=tk_array || pointee==nullptr ||
           pointee!=object_initializer_type(array->variant.array.element_type) ||
           address.offset<0 ||
