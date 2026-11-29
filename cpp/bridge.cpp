@@ -1069,6 +1069,29 @@ static constant_children constant_children_of(a_constant_ptr c)
   return {nullptr,false};
 }
 
+// Preserve native integer signedness and all representable 64-bit payload bits.
+static edgcpp_field native_integer_payload(a_constant_ptr c)
+{
+  if (c == nullptr || c->kind != ck_integer) return absent();
+  a_boolean overflow = FALSE;
+  if (int_constant_is_signed(c)) {
+    const auto value = value_of_integer_constant(c, &overflow);
+    if (!overflow && sizeof(value) <= sizeof(int64_t))
+      return signed_num(static_cast<int64_t>(value));
+  } else {
+    const auto value = unsigned_value_of_integer_constant(c, &overflow);
+    if (!overflow && sizeof(value) <= sizeof(uint64_t))
+      return num(static_cast<uint64_t>(value));
+  }
+  return absent();
+}
+
+static edgcpp_field expression_integer_payload(an_expr_node_ptr node)
+{
+  return node->kind == enk_constant
+      ? native_integer_payload(node->variant.constant.ptr) : absent();
+}
+
 static bool emit_initializer_constant_node(a_constant_ptr c,
     const constant_tree_owner &owner,const std::string &path,const std::string &parent)
 {
@@ -1105,16 +1128,7 @@ static bool emit_initializer_constant_node(a_constant_ptr c,
     }
   } else if (c->kind == ck_integer) {
     family=4;
-    a_boolean overflow=FALSE;
-    if (int_constant_is_signed(c)) {
-      const auto v=value_of_integer_constant(c,&overflow);
-      if (!overflow && sizeof(v)<=sizeof(int64_t))
-        payload=signed_num(static_cast<int64_t>(v));
-    } else {
-      const auto v=unsigned_value_of_integer_constant(c,&overflow);
-      if (!overflow && sizeof(v)<=sizeof(uint64_t))
-        payload=num(static_cast<uint64_t>(v));
-    }
+    payload = native_integer_payload(c);
   } else if (c->kind == ck_dynamic_init) {
     family=5;
     const auto d=c->variant.dynamic_init.ptr;
@@ -1327,19 +1341,7 @@ struct supplemental_block_walk {
       const char *raw=source_name(f->source_corresp);
       symbol=emit_symbol(f,3,raw==nullptr?"":raw);
     }
-    edgcpp_field payload=absent();
-    if (e->kind==enk_constant && e->variant.constant.ptr!=nullptr &&
-        e->variant.constant.ptr->kind==ck_integer) {
-      auto c=e->variant.constant.ptr;
-      a_boolean overflow=FALSE;
-      if (int_constant_is_signed(c)) {
-        auto v=value_of_integer_constant(c,&overflow);
-        if (!overflow && sizeof(v)<=sizeof(int64_t)) payload=signed_num(static_cast<int64_t>(v));
-      } else {
-        auto v=unsigned_value_of_integer_constant(c,&overflow);
-        if (!overflow && sizeof(v)<=sizeof(uint64_t)) payload=num(static_cast<uint64_t>(v));
-      }
-    }
+    const auto payload = expression_integer_payload(e);
     const bool block=e->kind==enk_statement;
     node(path,parent,"item",2,static_cast<unsigned>(e->kind),block?2:1,
          emit_type(e->type,0),symbol,
@@ -1562,19 +1564,7 @@ static bool emit_initializer_exec_node(an_expr_node_ptr e,
     const std::string &path,const std::string &parent)
 {
   const uint32_t symbol = emit_expression_reference(e, true).symbol;
-  edgcpp_field integer=absent();
-  if (e->kind==enk_constant && e->variant.constant.ptr!=nullptr &&
-      e->variant.constant.ptr->kind==ck_integer) {
-    auto c=e->variant.constant.ptr;
-    a_boolean overflow=FALSE;
-    if (int_constant_is_signed(c)) {
-      auto v=value_of_integer_constant(c,&overflow);
-      if (!overflow && sizeof(v)<=sizeof(int64_t)) integer=signed_num(static_cast<int64_t>(v));
-    } else {
-      auto v=unsigned_value_of_integer_constant(c,&overflow);
-      if (!overflow && sizeof(v)<=sizeof(uint64_t)) integer=num(static_cast<uint64_t>(v));
-    }
-  }
+  const auto integer = expression_integer_payload(e);
   const auto children=children_of(e);
   std::size_t operand_count=0;
   if (!native_list_count(children.first,[&](an_expr_node_ptr x){
@@ -2601,30 +2591,10 @@ static bool emit_expr_node(an_expr_node_ptr node, const std::string &function,
                              !node->type->incomplete && node->type->size != 0;
   const bool has_constant = node->kind == enk_constant &&
       node->variant.constant.ptr != nullptr;
-  bool has_integer = false;
-  int64_t integer_value = 0;
-  if (node->kind == enk_constant && node->variant.constant.ptr != nullptr &&
-      node->variant.constant.ptr->kind == ck_integer) {
-    a_constant_ptr constant = node->variant.constant.ptr;
-    a_boolean overflow = FALSE;
-    if (int_constant_is_signed(constant)) {
-      a_host_large_integer value = value_of_integer_constant(constant, &overflow);
-      if (!overflow && sizeof(value) <= sizeof(int64_t)) {
-        integer_value = static_cast<int64_t>(value);
-        has_integer = true;
-      }
-    } else {
-      a_host_large_unsigned value =
-          unsigned_value_of_integer_constant(constant, &overflow);
-      if (!overflow && sizeof(value) <= sizeof(uint64_t)) {
-        // Carry the full 64-bit bit pattern of unsigned C constants.
-        // The Rust wire value is a signed i64 carrier, not the C type.
-        uint64_t bits = static_cast<uint64_t>(value);
-        std::memcpy(&integer_value, &bits, sizeof(bits));
-        has_integer = true;
-      }
-    }
-  }
+  auto integer = expression_integer_payload(node);
+  // The ordinary expression schema historically uses an i64 bit carrier.
+  // Preserve its tag and all 64 bits without narrowing unsigned constants.
+  if (integer.tag == WIRE_UNSIGNED) integer.tag = WIRE_SIGNED;
   a_type_ptr related_type = nullptr;
   unsigned relationship = 0; // 1=pointee, 2=element, 3=return
   if (node->type != nullptr) {
@@ -2786,7 +2756,7 @@ static bool emit_expr_node(an_expr_node_ptr node, const std::string &function,
                   layout_known ? num(node->type->size) : absent(),
                   layout_known ? num(node->type->alignment) : absent(),
                   has_constant ? num(node->variant.constant.ptr->kind) : absent(),
-                  has_integer ? signed_num(integer_value) : absent(),
+                  integer,
                   relationship ? num(relationship) : absent(),
                   related_type ? num(related_type->kind) : absent(),
                   type_id ? num(type_id) : absent(),
