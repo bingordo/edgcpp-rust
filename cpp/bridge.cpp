@@ -1904,8 +1904,7 @@ static bool write_initializer_leaf(a_constant_ptr value,a_type_ptr type,
         (explicit_pointer_to_word &&
          address.kind!=abk_constant && address.kind!=abk_routine &&
          address.kind!=abk_variable) ||
-        address.is_object_reflection || address.one_past_the_end ||
-        address.subobject_path != nullptr)
+        address.is_object_reflection || address.subobject_path != nullptr)
       return false;
     a_variable_ptr variable=nullptr;
     a_constant_ptr literal=nullptr;
@@ -1930,10 +1929,20 @@ static bool write_initializer_leaf(a_constant_ptr value,a_type_ptr type,
             variable->is_gnu_alias)
           return false;
       }
-    } else if (address.kind==abk_constant && address.offset==0) {
+    } else if (address.kind==abk_constant) {
       literal=address.variant.constant;
       std::string witness;
       if (!native_static_literal_image(literal,witness)) return false;
+      const a_type_ptr array=object_initializer_type(literal->type);
+      const a_type_ptr pointer_type=object_initializer_type(type);
+      const a_type_ptr pointee=pointer_type!=nullptr && pointer_type->kind==tk_pointer
+          ? object_initializer_type(pointer_type->variant.pointer.type) : nullptr;
+      if (array==nullptr || array->kind!=tk_array || pointee==nullptr ||
+          pointee!=object_initializer_type(array->variant.array.element_type) ||
+          address.offset<0 ||
+          static_cast<uint64_t>(address.offset)>array->size ||
+          address.one_past_the_end!=(static_cast<uint64_t>(address.offset)==array->size))
+        return false;
     } else if (address.kind==abk_routine && address.offset==0) {
       routine=address.variant.routine;
       // Retain exactly the EDG function identity and its routine type.
