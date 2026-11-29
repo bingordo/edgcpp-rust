@@ -2058,12 +2058,12 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
                     if context==0 && position==0 &&
                         output.expressions.last().is_some_and(|e|
                             e.function==function && e.statement_path==statement_path &&
-                            source_matches(&e.path,e.kind)) {
+                            e.path==path && e.kind==expression_kind) {
                         NativeExpressionOwner::Statement {function,statement_path}
                     } else if context==1 && (1..=4).contains(&position) &&
                         output.control_expressions.last().is_some_and(|e|
                             e.function==function && e.statement_path==statement_path &&
-                            e.role==position && source_matches(&e.path,e.kind)) {
+                            e.role==position && e.path==path && e.kind==expression_kind) {
                         NativeExpressionOwner::Control {function,statement_path,role:position}
                     } else {return;}
                 }
@@ -2071,12 +2071,12 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
                     let Some(owner)=n(3).filter(|v|*v!=0).map(SymbolId) else {return;};
                     if context==2 && position==0 &&
                         output.initializer_expressions.last().is_some_and(|e|
-                            e.owner==owner && source_matches(&e.path,e.kind)) {
+                            e.owner==owner && e.path==path && e.kind==expression_kind) {
                         NativeExpressionOwner::Initializer {owner}
                     } else if context==3 &&
                         output.constructor_initializer_expressions.last().is_some_and(|e|
                             e.routine==owner && e.position==position &&
-                            source_matches(&e.path,e.kind)) {
+                            e.path==path && e.kind==expression_kind) {
                         NativeExpressionOwner::Constructor {routine:owner,position}
                     } else {return;}
                 }
@@ -2159,11 +2159,11 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
             });
         }
         121 => {
-            let (Some(context),Some(position),Some(path),Some(ty),Some(hex))=
-                (n(0),n(4),t(5),n(6),t(7)) else {return;};
+            let (Some(context),Some(position),Some(path),Some(ty),Some(hex),Some(expression_kind))=
+                (n(0),n(4),t(5),n(6),t(7),n(8)) else {return;};
             if context>3 || path.is_empty() || ty==0 ||
                 !seen.types.contains(&TypeId(ty)) ||
-                (fields[8].present() && n(8).is_none_or(|id|id==0)) {return;}
+                (fields[9].present() && n(9).is_none_or(|id|id==0)) {return;}
             let owner=match context {
                 0|1 if !fields[3].present()=>{
                     let (Some(function),Some(statement_path))=(t(1),t(2)) else {return;};
@@ -2200,7 +2200,7 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
             let key=(owner.clone(),path.clone());
             if !seen.native_expression_string_keys.insert(key) {return;}
             output.native_expression_string_images.push(NativeExpressionStringImage {
-                owner,path,ty:TypeId(ty),bytes,identity:n(8),
+                owner,path,ty:TypeId(ty),bytes,identity:n(9),
             });
         }
         120 => {
