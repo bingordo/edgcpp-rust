@@ -2171,12 +2171,12 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
                     if context==0 && position==0 &&
                         output.expressions.last().is_some_and(|e|
                             e.function==function && e.statement_path==statement_path &&
-                            source_matches(&e.path,e.kind)) {
+                            e.path==path && e.kind==expression_kind) {
                         NativeExpressionOwner::Statement {function,statement_path}
                     } else if context==1 && (1..=4).contains(&position) &&
                         output.control_expressions.last().is_some_and(|e|
                             e.function==function && e.statement_path==statement_path &&
-                            e.role==position && source_matches(&e.path,e.kind)) {
+                            e.role==position && e.path==path && e.kind==expression_kind) {
                         NativeExpressionOwner::Control {function,statement_path,role:position}
                     } else {return;}
                 }
@@ -2184,12 +2184,12 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
                     let Some(owner)=n(3).filter(|v|*v!=0).map(SymbolId) else {return;};
                     if context==2 && position==0 &&
                         output.initializer_expressions.last().is_some_and(|e|
-                            e.owner==owner && source_matches(&e.path,e.kind)) {
+                            e.owner==owner && e.path==path && e.kind==expression_kind) {
                         NativeExpressionOwner::Initializer {owner}
                     } else if context==3 &&
                         output.constructor_initializer_expressions.last().is_some_and(|e|
                             e.routine==owner && e.position==position &&
-                            source_matches(&e.path,e.kind)) {
+                            e.path==path && e.kind==expression_kind) {
                         NativeExpressionOwner::Constructor {routine:owner,position}
                     } else {return;}
                 }
