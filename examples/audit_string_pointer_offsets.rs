@@ -16,6 +16,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     refs.sort_by_key(|r|r.offset);
     assert_eq!(refs.len(),2);
     assert_eq!(refs[0].offset,0);
+    println!("REF0 addend={}", refs[0].addend);
+    println!("REF1 addend={}", refs[1].addend);
     assert_eq!(refs[0].addend,7);
     assert_eq!(refs[1].offset,8);
     assert_eq!(refs[1].addend,15);
