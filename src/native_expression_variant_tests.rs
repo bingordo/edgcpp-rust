@@ -13,6 +13,9 @@ fn absent()->WireField {
 fn send(state:&mut Collector,fields:[WireField;9]) {
     unsafe {collect((state as *mut Collector).cast(),107,fields.as_ptr(),fields.len(),0);}
 }
+fn send_string_image(state:&mut Collector,fields:[WireField;9]) {
+    unsafe {collect((state as *mut Collector).cast(),121,fields.as_ptr(),fields.len(),0);}
+}
 fn statement()->Collector {
     let mut state=Collector::default();
     state.il.expressions.push(Expression{
@@ -801,4 +804,70 @@ fn float_payload_preserves_exact_ieee_images() {
         send(&mut state,statement_fields(variant,raw));
         assert!(state.malformed);
     }
+}
+
+#[test]
+fn string_images_preserve_embedded_nuls_and_all_expression_owners() {
+    let mut state=statement();
+    state.seen.types.insert(TypeId(42));
+    state.il.types.push(TypeDef{id:TypeId(42),kind:0,related_role:None,related:None});
+    state.il.control_expressions.push(ControlExpression{
+        function:"f".into(),statement_path:"s".into(),role:1,path:"0".into(),
+        parent:None,kind:89,operator:None,type_id:Some(TypeId(42)),symbol_id:None,
+    });
+    state.il.initializer_expressions.push(InitializerExpression{
+        owner:SymbolId(9),path:"0".into(),parent:None,kind:89,
+        operator:None,type_id:Some(TypeId(42)),symbol_id:None,
+    });
+    state.il.constructor_initializer_expressions.push(ConstructorInitializerExpression{
+        routine:SymbolId(9),position:2,path:"0".into(),parent:None,kind:89,
+        operator:None,type_id:Some(TypeId(42)),symbol_id:None,
+    });
+    let hex=text("61006200");
+    for (context,owner,position) in [(0,absent(),0),(1,absent(),1),(2,num(9),0),(3,num(9),2)] {
+        let fields=[num(context),if context<2 {text("f")} else {absent()},
+            if context<2 {text("s")} else {absent()},owner,num(position),
+            text("0"),num(42),hex,num(17)];
+        send_string_image(&mut state,fields);
+        assert!(!state.malformed);
+    }
+    assert_eq!(state.il.native_expression_string_images.len(),4);
+    assert!(state.il.native_expression_string_images.iter().all(|image|
+        image.bytes==[b'a',0,b'b',0] && image.identity==Some(17)));
+    validate_native_expression_variant_coverage(&state.il).unwrap();
+}
+
+#[test]
+fn string_image_decoder_rejects_bad_owner_type_nul_and_duplicates() {
+    let mut state=statement();
+    state.seen.types.insert(TypeId(42));
+    state.il.types.push(TypeDef{id:TypeId(42),kind:0,related_role:None,related:None});
+    let fields=[num(0),text("f"),text("s"),absent(),num(0),text("0"),
+        num(42),text("61006200"),num(17)];
+    send_string_image(&mut state,fields);
+    assert!(!state.malformed);
+    send_string_image(&mut state,fields);
+    assert!(state.malformed);
+
+    let mut state=statement();
+    state.seen.types.insert(TypeId(42));
+    state.il.types.push(TypeDef{id:TypeId(42),kind:0,related_role:None,related:None});
+    let mut bad=fields;
+    bad[7]=text("610062");
+    send_string_image(&mut state,bad);
+    assert!(state.malformed);
+
+    let mut state=statement();
+    state.seen.types.insert(TypeId(42));
+    state.il.types.push(TypeDef{id:TypeId(42),kind:0,related_role:None,related:None});
+    let mut bad=fields;
+    bad[3]=num(9);
+    send_string_image(&mut state,bad);
+    assert!(state.malformed);
+
+    let mut state=statement();
+    let mut bad=fields;
+    bad[6]=num(42);
+    send_string_image(&mut state,bad);
+    assert!(state.malformed);
 }
