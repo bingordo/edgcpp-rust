@@ -4723,6 +4723,16 @@ fn validate_native_expression_variant_coverage(il:&Il)->Result<(),Error> {
         }
     }
     if !remaining.is_empty() {return Err(Error::MalformedCallback);}
+    let mut string_keys=HashSet::new();
+    for image in &il.native_expression_string_images {
+        let key=(image.owner.clone(),image.path.clone());
+        if !nodes.contains_key(&key) || image.path.is_empty() ||
+            image.ty.0==0 || !il.types.iter().any(|ty|ty.id==image.ty) ||
+            image.bytes.last()!=Some(&0) || image.identity==Some(0) ||
+            !string_keys.insert(key) {
+            return Err(Error::MalformedCallback);
+        }
+    }
     Ok(())
 }
 
