@@ -1874,6 +1874,8 @@ static bool resolve_designated_value(
   current=current->next;
   return true;
 }
+static bool standard_float_image(a_constant_ptr c, a_type_ptr ty,
+                                 uint32_t &width, uint64_t &bits);
 static bool write_initializer_leaf(a_constant_ptr value,a_type_ptr type,
     size_t offset,std::vector<uint8_t> &bytes,
     NativeAggregateRelocations *relocations) {
@@ -1990,6 +1992,15 @@ static bool write_initializer_leaf(a_constant_ptr value,a_type_ptr type,
       bits = static_cast<uint64_t>(v);
     }
     for (size_t i = 0; i < type->size; ++i)
+      bytes[offset + i] = static_cast<uint8_t>(bits >> (8 * i));
+    return true;
+  }
+  // Reuse the scalar IEEE encoder for aggregate float/double leaves.
+  if (value->kind == ck_float && type->kind == tk_float) {
+    uint32_t width = 0;
+    uint64_t bits = 0;
+    if (!standard_float_image(value, type, width, bits)) return false;
+    for (unsigned i = 0; i < width / 8; ++i)
       bytes[offset + i] = static_cast<uint8_t>(bits >> (8 * i));
     return true;
   }
