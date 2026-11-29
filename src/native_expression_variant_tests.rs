@@ -13,7 +13,7 @@ fn absent()->WireField {
 fn send(state:&mut Collector,fields:[WireField;9]) {
     unsafe {collect((state as *mut Collector).cast(),107,fields.as_ptr(),fields.len(),0);}
 }
-fn send_string_image(state:&mut Collector,fields:[WireField;9]) {
+fn send_string_image(state:&mut Collector,fields:[WireField;10]) {
     unsafe {collect((state as *mut Collector).cast(),121,fields.as_ptr(),fields.len(),0);}
 }
 fn statement()->Collector {
@@ -827,7 +827,7 @@ fn string_images_preserve_embedded_nuls_and_all_expression_owners() {
     for (context,owner,position) in [(0,absent(),0),(1,absent(),1),(2,num(9),0),(3,num(9),2)] {
         let fields=[num(context),if context<2 {text("f")} else {absent()},
             if context<2 {text("s")} else {absent()},owner,num(position),
-            text("0"),num(42),hex,num(17)];
+            text("0"),num(42),hex,num(89),num(17)];
         send_string_image(&mut state,fields);
         assert!(!state.malformed);
     }
@@ -843,7 +843,7 @@ fn string_image_decoder_rejects_bad_owner_type_nul_and_duplicates() {
     state.seen.types.insert(TypeId(42));
     state.il.types.push(TypeDef{id:TypeId(42),kind:0,related_role:None,related:None});
     let fields=[num(0),text("f"),text("s"),absent(),num(0),text("0"),
-        num(42),text("61006200"),num(17)];
+        num(42),text("61006200"),num(89),num(17)];
     send_string_image(&mut state,fields);
     assert!(!state.malformed);
     send_string_image(&mut state,fields);
