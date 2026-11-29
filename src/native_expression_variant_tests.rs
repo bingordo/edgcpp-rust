@@ -771,3 +771,34 @@ fn integer_payloads_keep_full_width_and_owner_identity() {
     send(&mut malformed,fields);
     assert!(malformed.malformed);
 }
+
+#[test]
+fn float_payload_preserves_exact_ieee_images() {
+    for (variant,width,bits) in [(9,32,0x80000000u64),(9,32,0x7fc01234),
+        (10,64,0x8000000000000000),(10,64,0x7ff8000000001234)] {
+        let mut state=statement();
+        let kind=native_variant_kind(7);
+        state.il.expressions[0].kind=kind;
+        let mut raw=num(0);
+        raw.value=bits;
+        let mut fields=statement_fields(variant,raw);
+        fields[6]=num(kind);
+        send(&mut state,fields);
+        assert!(!state.malformed);
+        assert_eq!(state.il.native_expression_variants[0].payload,
+            NativeExpressionPayload::ConstantFloat{width,bits});
+        validate_native_expression_variant_coverage(&state.il).unwrap();
+        state.il.control_expressions.push(ControlExpression{
+            function:"f".into(),statement_path:"s".into(),role:1,path:"0".into(),
+            parent:None,kind,operator:None,type_id:None,symbol_id:None,
+        });
+        send(&mut state,[num(1),text("f"),text("s"),absent(),num(1),text("0"),num(kind),num(variant),raw]);
+        assert!(!state.malformed);
+        validate_native_expression_variant_coverage(&state.il).unwrap();
+    }
+    for (variant,raw) in [(9,absent()),(10,absent()),(9,WireField{value:u64::MAX,..num(0)})] {
+        let mut state=statement();
+        send(&mut state,statement_fields(variant,raw));
+        assert!(state.malformed);
+    }
+}
