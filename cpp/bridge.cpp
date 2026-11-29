@@ -1766,7 +1766,7 @@ static bool pack_constant_bitfield(
       object_base > bytes.size()) return false;
   a_type_ptr type = object_initializer_type(field->type);
   if (type == nullptr || type->kind != tk_integer ||
-      type->size == 0 || type->size > 8 ||
+      type->size == 0 ||
       field->bit_size > type->size * 8) return false;
   const size_t byte_offset=object_base + field->offset;
   // A 64-bit value can occupy nine bytes when its first bit is unaligned.
