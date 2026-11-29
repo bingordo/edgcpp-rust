@@ -1757,13 +1757,13 @@ static bool pack_constant_bitfield(
   if (value == nullptr || value->kind != ck_integer || field == nullptr ||
       !field->is_bit_field || field->bit_size == 0 ||
       field->bit_size > 64 || field->offset_bit_remainder >= 8 ||
-      field->offset_bit_remainder + field->bit_size > 64 ||
       object_base > bytes.size()) return false;
   a_type_ptr type = object_initializer_type(field->type);
   if (type == nullptr || type->kind != tk_integer ||
       type->size == 0 || type->size > 8 ||
       field->bit_size > type->size * 8) return false;
   const size_t byte_offset=object_base + field->offset;
+  // A 64-bit value can occupy nine bytes when its first bit is unaligned.
   const size_t count=(field->offset_bit_remainder + field->bit_size + 7)/8;
   if (byte_offset<object_base || byte_offset>bytes.size() ||
       count>bytes.size()-byte_offset) return false;
