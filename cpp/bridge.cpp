@@ -2542,6 +2542,38 @@ static void emit_retained_eh_construct(
 // Export native variant-specific information after its original node.
 // The context identifies the owning tree, without overloading ordinary
 // operation discriminants or substituting a type operand for its result type.
+// Preserve EDG's symbolic address without converting it to host pointer bits.
+struct NativeSymbolAddress {
+  uint32_t symbol = 0;
+  int64_t offset = 0;
+  bool routine = false;
+};
+static NativeSymbolAddress native_symbol_address(a_constant_ptr constant,
+                                                  bool plain_object_only)
+{
+  if (constant == nullptr || constant->kind != ck_address) return {};
+  const auto &address = constant->variant.address;
+  if (address.is_object_reflection) return {};
+  if (address.kind == abk_routine && address.variant.routine != nullptr &&
+      address.offset == 0) {
+    auto target = address.variant.routine;
+    return {emit_symbol(target,1,
+        declaration_name(target->source_corresp,true,true)),0,true};
+  }
+  if (address.kind != abk_variable || address.variant.variable == nullptr ||
+      (plain_object_only && (address.one_past_the_end ||
+                            address.subobject_path != nullptr))) return {};
+  const auto delta = address.offset;
+  if (delta < static_cast<decltype(delta)>(std::numeric_limits<int64_t>::min()) ||
+      delta > static_cast<decltype(delta)>(std::numeric_limits<int64_t>::max()))
+    return {};
+  auto target = address.variant.variable;
+  const auto id = emit_symbol(target,2,
+      declaration_name(target->source_corresp,false));
+  emit_variable_type(target);
+  return {id,static_cast<int64_t>(delta),false};
+}
+
 static void emit_expression_variant(an_expr_node_ptr node, uint32_t context,
     const std::string &function, const std::string &statement,
     uint32_t owner, uint32_t position, const std::string &path)
@@ -2720,37 +2752,14 @@ static bool emit_expr_node(an_expr_node_ptr node, const std::string &function,
     emit_record(58, {txt(function), txt(stmt_path), txt(path),
                      num(type_id), num(fp_width), num(fp_bits)});
   }
-  if (has_constant &&
-      node->variant.constant.ptr->kind == ck_address &&
-      node->variant.constant.ptr->variant.address.kind == abk_variable) {
-    a_constant_ptr constant = node->variant.constant.ptr;
-    a_variable_ptr variable = constant->variant.address.variant.variable;
-    if (variable != nullptr && !constant->variant.address.is_object_reflection) {
-      const uint32_t target = emit_symbol(variable, 2,
-          declaration_name(variable->source_corresp, false));
-      emit_variable_type(variable);
-      // EDG gives a signed *byte* displacement, not an element index.
-      const auto offset = constant->variant.address.offset;
-      if (offset >= static_cast<decltype(offset)>(
-                        std::numeric_limits<int64_t>::min()) &&
-          offset <= static_cast<decltype(offset)>(
-                        std::numeric_limits<int64_t>::max())) {
-        emit_record(48, {txt(function), txt(stmt_path), txt(path),
-                         num(target), signed_num(static_cast<int64_t>(offset))});
-      }
-    }
-  }
-  // Some routine designators are already folded to ck_address/abk_routine
-  // by EDG (for example, both arms of a function-pointer conditional).
-  // Record the exact routine symbol, never treat a function as data bytes.
-  if (has_constant && node->variant.constant.ptr->kind == ck_address) {
-    const auto &address = node->variant.constant.ptr->variant.address;
-    if (address.kind == abk_routine && address.variant.routine != nullptr &&
-        address.offset == 0 && !address.is_object_reflection) {
-      a_routine_ptr target = address.variant.routine;
-      const uint32_t id = emit_symbol(target, 1,
-          declaration_name(target->source_corresp, true, true));
-      emit_record(55, {txt(function), txt(stmt_path), txt(path), num(id)});
+  if (has_constant) {
+    const auto address = native_symbol_address(node->variant.constant.ptr,false);
+    if (address.symbol != 0) {
+      if (address.routine)
+        emit_record(55,{txt(function),txt(stmt_path),txt(path),num(address.symbol)});
+      else
+        emit_record(48,{txt(function),txt(stmt_path),txt(path),
+                        num(address.symbol),signed_num(address.offset)});
     }
   }
   emit_record(6, {txt(function), txt(stmt_path), txt(path),
@@ -3663,14 +3672,9 @@ static void emit_statements(a_statement_ptr head, const std::string &function,
         if (variable_symbol != 0 && init->variable != nullptr &&
             init->kind == dik_constant && init->variant.constant.ptr != nullptr &&
             init->variant.constant.ptr->kind == ck_address) {
-          const auto &address = init->variant.constant.ptr->variant.address;
-          if (address.kind == abk_routine && address.variant.routine != nullptr &&
-              address.offset == 0 && !address.is_object_reflection) {
-            a_routine_ptr target = address.variant.routine;
-            const uint32_t id = emit_symbol(target, 1,
-                declaration_name(target->source_corresp, true, true));
-            emit_record(54, {txt(function), txt(path), num(id)});
-          }
+          const auto address = native_symbol_address(init->variant.constant.ptr,true);
+          if (address.symbol != 0 && address.routine)
+            emit_record(54,{txt(function),txt(path),num(address.symbol)});
         }
         // EDG folds 'float *p = &global' into a dik_constant stmk_init,
         // not an expression snapshot. Reuse the existing source-owned
@@ -3686,25 +3690,10 @@ static void emit_statements(a_statement_ptr head, const std::string &function,
             init->kind == dik_constant &&
             init->variant.constant.ptr != nullptr &&
             init->variant.constant.ptr->kind == ck_address) {
-          const auto &address = init->variant.constant.ptr->variant.address;
-          if (address.kind == abk_variable &&
-              address.variant.variable != nullptr &&
-              !address.one_past_the_end && !address.is_object_reflection &&
-              address.subobject_path == nullptr) {
-            const auto delta = address.offset;
-            if (delta >= static_cast<decltype(delta)>(
-                             std::numeric_limits<int64_t>::min()) &&
-                delta <= static_cast<decltype(delta)>(
-                             std::numeric_limits<int64_t>::max())) {
-              a_variable_ptr target = address.variant.variable;
-              const uint32_t target_symbol=emit_symbol(target,2,
-                  declaration_name(target->source_corresp,false));
-              emit_variable_type(target);
-              emit_record(48, {txt(function),txt(path),txt("0"),
-                               num(target_symbol),
-                               signed_num(static_cast<int64_t>(delta))});
-            }
-          }
+          const auto address = native_symbol_address(init->variant.constant.ptr,true);
+          if (address.symbol != 0 && !address.routine)
+            emit_record(48,{txt(function),txt(path),txt("0"),
+                            num(address.symbol),signed_num(address.offset)});
         }
         // Preserve exact constant aggregate values with their native type,
         // even for partially initialized or designated subobjects.
