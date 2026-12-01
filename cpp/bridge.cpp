@@ -1719,6 +1719,30 @@ struct NativeAggregateRelocations {
 // Exact target-machine byte image of EDG's own addressable string constant.
 // This is shared by the static aggregate image verifier and literal emitter.
 // Padding comes only from EDG's complete array extent, never source tokens.
+static bool native_string_image(a_constant_ptr literal, uint64_t extent,
+                                std::string &encoded)
+{
+  if (literal == nullptr || literal->kind != ck_string ||
+      literal->variant.string.value == nullptr ||
+      !native_image_size_fits(extent)) return false;
+  const size_t bytes = static_cast<size_t>(extent);
+  const auto n = literal->variant.string.length;
+  if (n > bytes) return false;
+  // Check the final byte before encoding; zero padding supplies a sentinel.
+  const auto *data = reinterpret_cast<const unsigned char *>(
+      literal->variant.string.value);
+  if (n == bytes && data[bytes-1] != 0) return false;
+  static constexpr char digits[] = "0123456789abcdef";
+  encoded.clear();
+  encoded.reserve(bytes*2);
+  for (size_t i=0;i<bytes;++i) {
+    const unsigned char value = i<n ? data[i] : 0;
+    encoded.push_back(digits[value>>4]);
+    encoded.push_back(digits[value&15]);
+  }
+  return true;
+}
+
 static bool native_static_literal_image(a_constant_ptr literal,
                                         std::string &encoded) {
   if (literal == nullptr || literal->kind != ck_string ||
@@ -1734,20 +1758,7 @@ static bool native_static_literal_image(a_constant_ptr literal,
       element->size != 1 ||
       type->variant.array.variant.number_of_elements != type->size)
     return false;
-  const size_t bytes=static_cast<size_t>(type->size);
-  const size_t n=static_cast<size_t>(literal->variant.string.length);
-  if (n > bytes) return false;
-  std::vector<uint8_t> image(bytes,0);
-  std::memcpy(image.data(),literal->variant.string.value,n);
-  if (image.back()!=0) return false;
-  static constexpr char digits[]="0123456789abcdef";
-  encoded.clear();
-  encoded.reserve(image.size()*2);
-  for (const uint8_t value:image) {
-    encoded.push_back(digits[value>>4]);
-    encoded.push_back(digits[value&15]);
-  }
-  return true;
+  return native_string_image(literal,type->size,encoded);
 }
 
 static bool native_expression_string_image(an_expr_node_ptr node,
@@ -1782,26 +1793,12 @@ static bool native_expression_string_image(an_expr_node_ptr node,
         !(C_mode() && pointee->kind==tk_void))) return false;
   } else return false;
   if (literal==nullptr) literal=value;
-  const size_t size=array!=nullptr ? static_cast<size_t>(array->size) :
-      static_cast<size_t>(literal->variant.string.length);
-  const size_t length=static_cast<size_t>(literal->variant.string.length);
-  if (!native_image_size_fits(size) || size==0 || length>size ||
-      literal->variant.string.value==nullptr) return false;
   if (array!=nullptr) {
     a_type_ptr element=object_initializer_type(array->variant.array.element_type);
     if (element==nullptr || element->size!=1) return false;
   }
-  std::vector<uint8_t> image(size,0);
-  std::memcpy(image.data(),literal->variant.string.value,length);
-  if (image.back()!=0) return false;
-  static constexpr char digits[]="0123456789abcdef";
-  encoded.clear();
-  encoded.reserve(image.size()*2);
-  for (uint8_t byte:image) {
-    encoded.push_back(digits[byte>>4]);
-    encoded.push_back(digits[byte&15]);
-  }
-  return true;
+  return native_string_image(literal,array!=nullptr ? array->size :
+                             literal->variant.string.length,encoded);
 }
 static void emit_expression_string_image(
     an_expr_node_ptr node, uint32_t context, const std::string &function,
