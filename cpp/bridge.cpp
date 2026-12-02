@@ -1949,6 +1949,18 @@ static bool resolve_designated_value(
 }
 static bool standard_float_image(a_constant_ptr c, a_type_ptr ty,
                                  uint32_t &width, uint64_t &bits);
+// Shared checked displacement extraction; callers retain their own address
+// eligibility rules and do not emit symbols during aggregate probing.
+static bool native_address_offset(a_constant_ptr value,int64_t &offset)
+{
+  if (value==nullptr || value->kind!=ck_address) return false;
+  const auto delta=value->variant.address.offset;
+  if (delta < static_cast<decltype(delta)>(std::numeric_limits<int64_t>::min()) ||
+      delta > static_cast<decltype(delta)>(std::numeric_limits<int64_t>::max()))
+    return false;
+  offset=static_cast<int64_t>(delta);
+  return true;
+}
 static bool write_initializer_leaf(a_constant_ptr value,a_type_ptr type,
     size_t offset,std::vector<uint8_t> &bytes,
     NativeAggregateRelocations *relocations) {
@@ -2019,14 +2031,9 @@ static bool write_initializer_leaf(a_constant_ptr value,a_type_ptr type,
     } else {
       return false;
     }
-    const auto delta = address.offset;
-    if (delta < static_cast<decltype(delta)>(
-                    std::numeric_limits<int64_t>::min()) ||
-        delta > static_cast<decltype(delta)>(
-                    std::numeric_limits<int64_t>::max()))
-      return false;
-    return relocations->append({offset,variable,literal,routine,
-                                static_cast<int64_t>(delta)});
+    int64_t delta=0;
+    if (!native_address_offset(value,delta)) return false;
+    return relocations->append({offset,variable,literal,routine,delta});
   }
   // EDG represents a C null pointer constant in static aggregate data as
   // ck_integer with the final pointer type. Write only a *proven zero* for
@@ -2563,15 +2570,13 @@ static NativeSymbolAddress native_symbol_address(a_constant_ptr constant,
   if (address.kind != abk_variable || address.variant.variable == nullptr ||
       (plain_object_only && (address.one_past_the_end ||
                             address.subobject_path != nullptr))) return {};
-  const auto delta = address.offset;
-  if (delta < static_cast<decltype(delta)>(std::numeric_limits<int64_t>::min()) ||
-      delta > static_cast<decltype(delta)>(std::numeric_limits<int64_t>::max()))
-    return {};
+  int64_t delta=0;
+  if (!native_address_offset(constant,delta)) return {};
   auto target = address.variant.variable;
   const auto id = emit_symbol(target,2,
       declaration_name(target->source_corresp,false));
   emit_variable_type(target);
-  return {id,static_cast<int64_t>(delta),false};
+  return {id,delta,false};
 }
 
 static void emit_expression_variant(an_expr_node_ptr node, uint32_t context,
