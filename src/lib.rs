@@ -2225,7 +2225,7 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
             if context>3 || path.is_empty() || ty==0 || target==0 ||
                 !seen.types.contains(&TypeId(ty)) ||
                 !seen.symbols.contains(&SymbolId(target)) ||
-                expression_kind!=native_variant_kind(7) ||
+                graph::native_expression_variant_family(expression_kind)!=7 ||
                 flags & !7 != 0 || (flags & 1 != 0 && offset!=0) {return;}
             let owner=match context {
                 0|1 if !fields[3].present()=>{
