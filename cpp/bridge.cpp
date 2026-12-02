@@ -2586,6 +2586,22 @@ static void emit_expression_variant(an_expr_node_ptr node, uint32_t context,
           statement,path},"",path,false});
   }
   emit_expression_string_image(node,context,function,statement,owner,position,path);
+  if (node->kind == enk_constant) {
+    auto constant = node->variant.constant.ptr;
+    const auto address = native_symbol_address(constant,false);
+    if (address.symbol != 0) {
+      const auto type = emit_type(node->type,0);
+      const auto &native = constant->variant.address;
+      const uint32_t flags = (address.routine ? 1u : 0u) |
+          (native.one_past_the_end ? 2u : 0u) |
+          (native.subobject_path != nullptr ? 4u : 0u);
+      if (type != 0)
+        emit_record(122,{num(context),context<2 ? txt(function) : absent(),
+            context<2 ? txt(statement) : absent(),context>=2 ? num(owner) : absent(),
+            num(position),txt(path),num(type),num(address.symbol),
+            num(static_cast<unsigned>(node->kind)),signed_num(address.offset),num(flags)});
+    }
+  }
   uint32_t variant = 0;
   edgcpp_field payload = absent();
   switch (node->kind) {
