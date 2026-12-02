@@ -132,6 +132,7 @@ pub struct Il {
     pub native_expression_variants: Vec<NativeExpressionVariant>,
     /// Owner-keyed exact narrow-string images, including initializer/control trees.
     pub native_expression_string_images: Vec<NativeExpressionStringImage>,
+    pub native_expression_addresses: Vec<NativeExpressionAddress>,
     /// References and definitions of native goto labels.
     pub statement_labels: Vec<StatementLabel>,
     /// EDG case/default metadata from native switch statements.
@@ -1067,6 +1068,18 @@ pub struct NativeExpressionStringImage {
     pub identity:Option<u32>,
 }
 
+/// Symbolic EDG address; flags: routine=1, one-past=2, subobject path present=4.
+/// A presence flag is not a reconstruction of the subobject path.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct NativeExpressionAddress {
+    pub owner:NativeExpressionOwner,
+    pub path:String,
+    pub ty:TypeId,
+    pub target:SymbolId,
+    pub offset:i64,
+    pub flags:u32,
+}
+
 /// A variable declared by a particular statement. More than one variable
 /// can share the same statement, in source-list order. The `is_vla` flag
 /// identifies a stmk_vla_decl allocation/declaration.
@@ -1723,6 +1736,7 @@ struct WireSeen {
     native_retained_eh_construct_keys: HashSet<(String,String,u32,String)>,
     native_expression_variant_keys: HashSet<(NativeExpressionOwner,String)>,
     native_expression_string_keys: HashSet<(NativeExpressionOwner,String)>,
+    native_expression_address_keys: HashSet<(NativeExpressionOwner,String)>,
     /// Source-keyed event-62 literal locations, maintained as they arrive.
     literal_expression_sites: HashSet<(String,String,String)>,
     /// Each source location may carry exactly one event-120 identity.
@@ -1898,6 +1912,7 @@ fn callback_record_count(il: &Il, kind: u32) -> Option<usize> {
         119 => Some(il.native_file_init_identities.len()),
         120 => Some(il.literal_identities.len()),
         121 => Some(il.native_expression_string_images.len()),
+        122 => Some(il.native_expression_addresses.len()),
         53 => Some(il.statement_switch_cases.len()),
         18 => Some(il.calls.len()),
         70 => Some(il.implicit_pointer_casts.len()),
@@ -2201,6 +2216,51 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
             if !seen.native_expression_string_keys.insert(key) {return;}
             output.native_expression_string_images.push(NativeExpressionStringImage {
                 owner,path,ty:TypeId(ty),bytes,identity:n(9),
+            });
+        }
+        122 => {
+            let (Some(context),Some(position),Some(path),Some(ty),Some(target),Some(expression_kind),Some(flags))=
+                (n(0),n(4),t(5),n(6),n(7),n(8),n(10)) else {return;};
+            let offset=fields[9].value as i64;
+            if context>3 || path.is_empty() || ty==0 || target==0 ||
+                !seen.types.contains(&TypeId(ty)) ||
+                !seen.symbols.contains(&SymbolId(target)) ||
+                graph::native_expression_variant_family(expression_kind)!=7 ||
+                flags & !7 != 0 || (flags & 1 != 0 && offset!=0) {return;}
+            let owner=match context {
+                0|1 if !fields[3].present()=>{
+                    let (Some(function),Some(statement_path))=(t(1),t(2)) else {return;};
+                    if function.is_empty() || statement_path.is_empty() {return;}
+                    if context==0 && position==0 &&
+                        output.expressions.last().is_some_and(|e|
+                            e.function==function && e.statement_path==statement_path &&
+                            e.path==path && e.kind==expression_kind) {
+                        NativeExpressionOwner::Statement {function,statement_path}
+                    } else if context==1 && (1..=4).contains(&position) &&
+                        output.control_expressions.last().is_some_and(|e|
+                            e.function==function && e.statement_path==statement_path &&
+                            e.role==position && e.path==path && e.kind==expression_kind) {
+                        NativeExpressionOwner::Control {function,statement_path,role:position}
+                    } else {return;}
+                }
+                2|3 if !fields[1].present() && !fields[2].present()=>{
+                    let Some(owner)=n(3).filter(|v|*v!=0).map(SymbolId) else {return;};
+                    if context==2 && position==0 &&
+                        output.initializer_expressions.last().is_some_and(|e|
+                            e.owner==owner && e.path==path && e.kind==expression_kind) {
+                        NativeExpressionOwner::Initializer {owner}
+                    } else if context==3 &&
+                        output.constructor_initializer_expressions.last().is_some_and(|e|
+                            e.routine==owner && e.position==position &&
+                            e.path==path && e.kind==expression_kind) {
+                        NativeExpressionOwner::Constructor {routine:owner,position}
+                    } else {return;}
+                }
+                _=>return,
+            };
+            if !seen.native_expression_address_keys.insert((owner.clone(),path.clone())) {return;}
+            output.native_expression_addresses.push(NativeExpressionAddress {
+                owner,path,ty:TypeId(ty),target:SymbolId(target),offset,flags,
             });
         }
         120 => {

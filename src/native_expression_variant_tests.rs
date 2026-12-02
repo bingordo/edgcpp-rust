@@ -871,3 +871,70 @@ fn string_image_decoder_rejects_bad_owner_type_nul_and_duplicates() {
     send_string_image(&mut state,bad);
     assert!(state.malformed);
 }
+
+fn send_address(state:&mut Collector,fields:[WireField;11]) {
+    unsafe {collect((state as *mut Collector).cast(),122,fields.as_ptr(),fields.len(),0);}
+}
+
+#[test]
+fn symbolic_addresses_preserve_signed_offsets_and_all_owners() {
+    let mut state=statement();
+    let kind=native_variant_kind(7);
+    state.il.expressions[0].kind=kind;
+    state.seen.types.insert(TypeId(42));
+    state.seen.symbols.insert(SymbolId(17));
+    state.il.control_expressions.push(ControlExpression{
+        function:"f".into(),statement_path:"s".into(),role:1,path:"0".into(),
+        parent:None,kind,operator:None,type_id:Some(TypeId(42)),symbol_id:None,
+    });
+    state.il.initializer_expressions.push(InitializerExpression{
+        owner:SymbolId(9),path:"0".into(),parent:None,kind,
+        operator:None,type_id:Some(TypeId(42)),symbol_id:None,
+    });
+    state.il.constructor_initializer_expressions.push(ConstructorInitializerExpression{
+        routine:SymbolId(9),position:2,path:"0".into(),parent:None,kind,
+        operator:None,type_id:Some(TypeId(42)),symbol_id:None,
+    });
+    for (context,owner,position) in [(0,absent(),0),(1,absent(),1),(2,num(9),0),(3,num(9),2)] {
+        let offset=if context==3 {0i64} else {-17i64};
+        let flags=if context==3 {1} else {6};
+        send_address(&mut state,[num(context),if context<2 {text("f")} else {absent()},
+            if context<2 {text("s")} else {absent()},owner,num(position),
+            text("0"),num(42),num(17),num(kind),
+            WireField{tag:wire_tags::SIGNED,value:offset as u64,..num(0)},num(flags)]);
+        assert!(!state.malformed);
+    }
+    assert_eq!(state.il.native_expression_addresses.len(),4);
+    for record in &state.il.native_expression_addresses[..3] {
+        assert_eq!((record.offset,record.flags,record.target),(-17,6,SymbolId(17)));
+    }
+    assert_eq!((state.il.native_expression_addresses[3].offset,
+        state.il.native_expression_addresses[3].flags),(0,1));
+}
+
+#[test]
+fn symbolic_address_decoder_rejects_invalid_records() {
+    let kind=native_variant_kind(7);
+    let setup=|| {
+        let mut state=statement();
+        state.il.expressions[0].kind=kind;
+        state.seen.types.insert(TypeId(42));
+        state.seen.symbols.insert(SymbolId(17));
+        state
+    };
+    let fields=[num(0),text("f"),text("s"),absent(),num(0),text("0"),
+        num(42),num(17),num(kind),WireField{tag:wire_tags::SIGNED,value:8,..num(0)},num(0)];
+    for (index,value) in [(6,num(43)),(7,num(18)),(10,num(8)),(10,num(1)),
+        (9,num(8)),(3,num(9)),(5,text("wrong"))] {
+        let mut state=setup();
+        let mut bad=fields;
+        bad[index]=value;
+        send_address(&mut state,bad);
+        assert!(state.malformed);
+    }
+    let mut state=setup();
+    send_address(&mut state,fields);
+    assert!(!state.malformed);
+    send_address(&mut state,fields);
+    assert!(state.malformed);
+}
