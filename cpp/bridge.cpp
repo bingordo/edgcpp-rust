@@ -1989,8 +1989,9 @@ static bool write_initializer_leaf(a_constant_ptr value,a_type_ptr type,
         (explicit_pointer_to_word &&
          address.kind!=abk_constant && address.kind!=abk_routine &&
          address.kind!=abk_variable) ||
-        address.is_object_reflection || address.one_past_the_end ||
-        address.subobject_path != nullptr)
+        address.is_object_reflection ||
+        ((explicit_pointer_to_word || address.kind!=abk_variable) &&
+         (address.one_past_the_end || address.subobject_path != nullptr)))
       return false;
     a_variable_ptr variable=nullptr;
     a_constant_ptr literal=nullptr;
