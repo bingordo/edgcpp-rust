@@ -364,12 +364,17 @@ struct M8PointerArray { int padding; int *refs[2]; };
 struct M8PointerArray m8_pointer_array = {
     .padding = 6, .refs = { &m8_reloc_target, &m8_reloc_values[2] }
 };
+static struct { int pad; int values[3]; } m8_reloc_member = { 19, { 23, 29, 31 } };
+static struct M8PointerArray m8_subobject_refs = {
+    .refs = { &m8_reloc_member.values[1], m8_reloc_member.values + 3 }
+};
 long m8_static_pointer_relocs(void)
 {
     return m8_pointer_to_forward.tag + *m8_pointer_to_forward.pointer +
            m8_pointer_to_element.tag + *m8_pointer_to_element.pointer +
            m8_pointer_array.padding + *m8_pointer_array.refs[0] +
-           *m8_pointer_array.refs[1];
+           *m8_pointer_array.refs[1] + *m8_subobject_refs.refs[0] +
+           m8_subobject_refs.refs[1][-1];
 }
 
 /* M8 native bitfield offsets, cross-byte field ranges and RMW semantics.
