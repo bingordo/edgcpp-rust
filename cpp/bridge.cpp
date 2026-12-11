@@ -2042,11 +2042,8 @@ static bool write_initializer_leaf(a_constant_ptr value,a_type_ptr type,
   // This is separate from symbolic abk_constant and abk_variable addresses.
   if (value->kind==ck_integer && type->kind==tk_pointer &&
       type->size==8) {
-    a_boolean overflow=FALSE;
-    const bool is_zero=int_constant_is_signed(value)
-        ? value_of_integer_constant(value,&overflow)==0
-        : unsigned_value_of_integer_constant(value,&overflow)==0;
-    if (overflow || !is_zero) return false;
+    const auto payload = native_integer_payload(value);
+    if (payload.tag == WIRE_ABSENT || payload.value != 0) return false;
     if (relocations!=nullptr) {
       for (const auto &prior:*relocations) {
         if (prior.byte_offset>bytes.size() ||
@@ -2060,18 +2057,9 @@ static bool write_initializer_leaf(a_constant_ptr value,a_type_ptr type,
   }
   if (value->kind == ck_integer &&
       type->kind == tk_integer && type->size <= 8) {
-    a_boolean overflow = FALSE;
-    uint64_t bits = 0;
-    if (int_constant_is_signed(value)) {
-      a_host_large_integer v = value_of_integer_constant(value, &overflow);
-      if (overflow || sizeof(v) > sizeof(int64_t)) return false;
-      bits = static_cast<uint64_t>(static_cast<int64_t>(v));
-    } else {
-      a_host_large_unsigned v =
-          unsigned_value_of_integer_constant(value, &overflow);
-      if (overflow || v > std::numeric_limits<uint64_t>::max()) return false;
-      bits = static_cast<uint64_t>(v);
-    }
+    const auto payload = native_integer_payload(value);
+    if (payload.tag == WIRE_ABSENT) return false;
+    const uint64_t bits = payload.value;
     for (size_t i = 0; i < type->size; ++i)
       bytes[offset + i] = static_cast<uint8_t>(bits >> (8 * i));
     return true;
