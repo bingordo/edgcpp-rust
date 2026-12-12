@@ -5406,7 +5406,7 @@ pub fn collect_file_init_identity_associations(
     Ok(associations)
 }
 
-fn validate_complete_native_snapshot(il:&Il) -> Result<(),Error> {
+fn validate_complete_native_snapshot(il:&Il) -> Result<graph::Graph,Error> {
     if il.cpp_language.is_none() ||
        validate_native_c_language_separation(il).is_err() ||
        validate_native_global_materialization_coverage(il).is_err() ||
@@ -5444,11 +5444,10 @@ fn validate_complete_native_snapshot(il:&Il) -> Result<(),Error> {
        validate_native_lifetime_destruction_counts(il).is_err() ||
        validate_native_lifetime_child_counts(il).is_err() ||
        validate_native_lifetime_scope_owners(il).is_err() ||
-       validate_native_function_declaration_counts(il).is_err() ||
-       graph::Graph::from_il(il).is_err() {
+       validate_native_function_declaration_counts(il).is_err() {
         return Err(Error::MalformedCallback);
     }
-    Ok(())
+    graph::Graph::from_il(il).map_err(|_| Error::MalformedCallback)
 }
 
 /// Execute the front end with the supplied command-line arguments.
@@ -5460,19 +5459,29 @@ fn validate_complete_native_snapshot(il:&Il) -> Result<(),Error> {
 /// The caller must ensure that the EDG target configuration and input paths
 /// are appropriate for the selected EDG command-line options.
 pub fn compile<S: AsRef<str>>(args: &[S]) -> Result<Compilation, Error> {
-    let result=compile_structural(args)?;
+    compile_with_graph(args).map(|(result, _)| result)
+}
+
+/// Compile and retain the validated graph for consumers that need it.
+/// Failed EDG compilations return diagnostic IL and no graph.
+pub fn compile_with_graph<S: AsRef<str>>(args: &[S]) -> Result<(Compilation, Option<graph::Graph>), Error> {
+    let (result, graph)=compile_structural_with_graph(args)?;
     // Existing consumers have no detached block lowering contract. Never
     // make a supplemental block silently executable by dropping its effects.
     if !result.il.native_supplemental_block_nodes.is_empty() {
         return Err(Error::MalformedCallback);
     }
-    Ok(result)
+    Ok((result, graph))
 }
 
 /// Opt in to a structural snapshot containing detached supplemental blocks.
 /// This is NOT a code-generation admission API; callers must reject or
 /// explicitly implement every detached block before executing the IL.
 pub fn compile_structural<S: AsRef<str>>(args:&[S])->Result<Compilation,Error> {
+    compile_structural_with_graph(args).map(|(result, _)| result)
+}
+
+fn compile_structural_with_graph<S: AsRef<str>>(args:&[S])->Result<(Compilation,Option<graph::Graph>),Error> {
     let _lock = COMPILER_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     if args.is_empty() { return Err(Error::EmptyArguments); }
     if args.len() > c_int::MAX as usize {
@@ -5496,10 +5505,12 @@ pub fn compile_structural<S: AsRef<str>>(args:&[S])->Result<Compilation,Error> {
     }
     // Failed compilations may provide partial diagnostic snapshots; on
     // success, require every native-mandatory provenance record.
-    if code == 0 {
-        validate_complete_native_snapshot(&collector.il)?;
-    }
-    Ok(Compilation { status: code, il: collector.il })
+    let graph = if code == 0 {
+        Some(validate_complete_native_snapshot(&collector.il)?)
+    } else {
+        None
+    };
+    Ok((Compilation { status: code, il: collector.il }, graph))
 }
 
 #[cfg(test)]
