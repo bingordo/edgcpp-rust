@@ -4736,10 +4736,17 @@ void back_end(void)
 #if SEPARATE_ROUTINES_FOR_FILE_SCOPE_DYNAMIC_INITS
   a_routine_list_entry_ptr init_entry =
       il_header.file_scope_dynamic_init_routines;
-  std::size_t init_position = 0,init_count=0;
-  if (!native_next_count(init_entry,init_count)) return;
+  // The schedule has no count header. Check cycles and ordinal
+  // representability while emitting, rather than counting it first.
+  std::size_t init_position = 0;
+  std::unordered_set<a_routine_list_entry_ptr> seen_init_entries;
   for (; init_entry != nullptr;
        init_entry = init_entry->next, ++init_position) {
+    if (init_position == std::numeric_limits<uint32_t>::max() ||
+        !seen_init_entries.insert(init_entry).second) {
+      report_incomplete_snapshot();
+      return;
+    }
     a_routine_ptr routine = init_entry->routine;
     if (routine == nullptr) {
       report_incomplete_snapshot();
