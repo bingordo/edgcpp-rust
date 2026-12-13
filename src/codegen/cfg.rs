@@ -572,7 +572,7 @@ fn lower(
             let cases:Vec<_>=il.statement_switch_cases.iter()
                 .filter(|c|c.function==*function && c.statement_path==*path)
                 .collect();
-            if cases.len()!=1 || cases[0].status==2 {
+            if cases.len()!=1 || matches!(cases[0].status,2|3) {
                 return Err(invalid("unsupported switch case value/range"));
             }
             Ok(vec![Stmt::Case(cases[0].value)])

@@ -1977,7 +1977,8 @@ impl Graph {
         for case in &il.statement_switch_cases {
             let key=(case.function.clone(),case.statement_path.clone());
             if !smap.contains_key(&key) || !switch_case_keys.insert(key.clone()) ||
-                case.status>2 || (case.status==1)!=case.value.is_some() {
+                case.status>3 || matches!(case.status,1|3)!=case.value.is_some() ||
+                (case.status==3)!=case.high.is_some() {
                 return Err(GraphError::InvalidStatementLabel {
                     function:key.0,path:key.1,
                 });

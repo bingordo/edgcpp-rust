@@ -3752,42 +3752,37 @@ static void emit_statements(a_statement_ptr head, const std::string &function,
         emit_record(44, {txt(function), txt(path), num(loop_kind)});
     }
     if (stmt->kind == stmk_switch_case) {
-      // A case/default has no executable expression of its own. Preserve
-      // native integer values as an i64 bit carrier, including unsigned
-      // 64-bit values. Status: 0=default, 1=integer, 2=unsupported.
+      // Both endpoints use the same lossless 64-bit carrier.
+      auto integer_bits = [](a_constant_ptr constant, int64_t &bits) {
+        if (constant == nullptr || constant->kind != ck_integer) return false;
+        a_boolean overflow = FALSE;
+        if (int_constant_is_signed(constant)) {
+          a_host_large_integer value = value_of_integer_constant(constant, &overflow);
+          if (overflow || sizeof(value) > sizeof(int64_t)) return false;
+          bits = static_cast<int64_t>(value);
+        } else {
+          a_host_large_unsigned value = unsigned_value_of_integer_constant(constant, &overflow);
+          if (overflow || value > static_cast<a_host_large_unsigned>(
+              std::numeric_limits<uint64_t>::max())) return false;
+          uint64_t raw = static_cast<uint64_t>(value);
+          std::memcpy(&bits, &raw, sizeof(bits));
+        }
+        return true;
+      };
       a_switch_case_entry_ptr entry = stmt->variant.switch_case.extra_info;
       uint32_t status = 2;
-      int64_t bits = 0;
+      int64_t bits = 0, high = 0;
       if (entry != nullptr) {
-        if (entry->case_value == nullptr) {
-          status = 0;
-        } else if (entry->case_value->kind == ck_integer) {
-          a_boolean overflow = FALSE;
-          if (int_constant_is_signed(entry->case_value)) {
-            a_host_large_integer value =
-                value_of_integer_constant(entry->case_value, &overflow);
-            if (!overflow && sizeof(value) <= sizeof(int64_t)) {
-              bits = static_cast<int64_t>(value);
-              status = 1;
-            }
-          } else {
-            a_host_large_unsigned value =
-                unsigned_value_of_integer_constant(entry->case_value, &overflow);
-            if (!overflow &&
-                value <= static_cast<a_host_large_unsigned>(
-                    std::numeric_limits<uint64_t>::max())) {
-              uint64_t raw = static_cast<uint64_t>(value);
-              std::memcpy(&bits, &raw, sizeof(bits));
-              status = 1;
-            }
-          }
-        }
+        if (entry->case_value == nullptr) status = 0;
+        else if (integer_bits(entry->case_value, bits)) status = 1;
 #if GNU_EXTENSIONS_ALLOWED
-        if (entry->range_end != nullptr) status = 2;
+        if (entry->range_end != nullptr)
+          status = status == 1 && integer_bits(entry->range_end, high) ? 3 : 2;
 #endif
       }
       emit_record(53, {txt(function), txt(path), num(status),
-                       status == 1 ? signed_num(bits) : absent()});
+                       status == 1 || status == 3 ? signed_num(bits) : absent(),
+                       status == 3 ? signed_num(high) : absent()});
     }
     // Independently certify which optional supplemental control roots
     // were owned by this native statement, including all-zero masks.
