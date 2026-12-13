@@ -3982,13 +3982,11 @@ fn validate_native_call_dispatch_coverage(il:&Il)->Result<(),&'static str> {
 /// boundary also covers required type details and relationship edges.
 // Successful native compilations must retain exactly one attributes event
 // for each statement, including compiler-synthesized for increments.
-fn validate_native_statement_attribute_coverage(il:&Il) -> Result<(),Error> {
-    let statements: HashSet<_> = il.statements.iter()
-        .map(|s| (s.function.as_str(), s.path.as_str())).collect();
+fn validate_native_statement_attribute_coverage(il:&Il, statements:&std::collections::HashMap<(&str,&str),u32>) -> Result<(),Error> {
     let mut attributes = HashSet::with_capacity(il.statement_attributes.len());
     for attr in &il.statement_attributes {
         let key = (attr.function.as_str(), attr.statement_path.as_str());
-        if !statements.contains(&key) || !attributes.insert(key) {
+        if !statements.contains_key(&key) || !attributes.insert(key) {
             return Err(Error::MalformedCallback);
         }
     }
@@ -4000,7 +3998,12 @@ fn validate_native_statement_attribute_coverage(il:&Il) -> Result<(),Error> {
 
 // Native count proofs must be independent of the events whose completeness
 // they establish; never infer the expected length from the received tail.
+#[cfg(test)]
 fn validate_native_tree_count_coverage(il:&Il)->Result<(),Error> {
+    validate_native_tree_counts(il, false)
+}
+
+fn validate_native_tree_counts(il:&Il, check_attributes:bool)->Result<(),Error> {
     use std::collections::HashMap;
     let mut expression_keys=HashSet::with_capacity(il.expressions.len());
     let mut child_counts:HashMap<(&str,&str,&str),usize>=HashMap::new();
@@ -4028,6 +4031,9 @@ fn validate_native_tree_count_coverage(il:&Il)->Result<(),Error> {
     let statement_kinds:HashMap<(&str,&str),u32>=il.statements.iter()
         .map(|stmt| ((stmt.function.as_str(),stmt.path.as_str()),
                       graph::native_statement_kind(stmt.kind))).collect();
+    if check_attributes {
+        validate_native_statement_attribute_coverage(il, &statement_kinds)?;
+    }
     for stmt in &il.statements {
         let (edge,index)=if let Some(parent)=&stmt.parent {
             let Some(rest)=stmt.path.strip_prefix(parent.as_str()).and_then(|rest| rest.strip_prefix('.')) else {
@@ -4203,27 +4209,26 @@ fn validate_native_child_witnesses<K:Eq+std::hash::Hash+Clone>(
 fn validate_native_supplemental_child_counts(il:&Il)->Result<(),Error> {
     validate_native_child_witnesses(
         il.control_expressions.iter().map(|e|{
-            let identity=|p:&str| (e.function.clone(),e.statement_path.clone(),e.role,p.to_owned());
-            (identity(&e.path),e.parent.as_deref().map(identity))
+            ((e.function.as_str(),e.statement_path.as_str(),e.role,e.path.as_str()),
+             e.parent.as_deref().map(|p|(e.function.as_str(),e.statement_path.as_str(),e.role,p)))
         }),
         il.native_control_child_counts.iter().map(|p|
-            ((p.function.clone(),p.statement_path.clone(),p.role,p.path.clone()),p.count))
+            ((p.function.as_str(),p.statement_path.as_str(),p.role,p.path.as_str()),p.count))
     )?;
     validate_native_child_witnesses(
         il.initializer_expressions.iter().map(|e|{
-            let identity=|p:&str|(e.owner,p.to_owned());
-            (identity(&e.path),e.parent.as_deref().map(identity))
+            ((e.owner,e.path.as_str()),e.parent.as_deref().map(|p|(e.owner,p)))
         }),
         il.native_initializer_child_counts.iter().map(|p|
-            ((p.owner,p.path.clone()),p.count))
+            ((p.owner,p.path.as_str()),p.count))
     )?;
     validate_native_child_witnesses(
         il.constructor_initializer_expressions.iter().map(|e|{
-            let identity=|p:&str|(e.routine,e.position,p.to_owned());
-            (identity(&e.path),e.parent.as_deref().map(identity))
+            ((e.routine,e.position,e.path.as_str()),
+             e.parent.as_deref().map(|p|(e.routine,e.position,p)))
         }),
         il.native_constructor_child_counts.iter().map(|p|
-            ((p.routine,p.position,p.path.clone()),p.count))
+            ((p.routine,p.position,p.path.as_str()),p.count))
     )
 }
 
@@ -5422,8 +5427,7 @@ fn validate_complete_native_snapshot(il:&Il, verify_graph:bool) -> Result<Option
        validate_virtual_receiver_reuses(il).is_err() ||
        validate_virtual_entry_index_selections(il).is_err() ||
        validate_virtual_vptr_receiver_pairs(il).is_err() ||
-       validate_native_statement_attribute_coverage(il).is_err() ||
-       validate_native_tree_count_coverage(il).is_err() ||
+       validate_native_tree_counts(il, true).is_err() ||
        validate_native_supplemental_child_counts(il).is_err() ||
        retained_eh::checked_retained_eh_actions(il).is_err() ||
        retained_eh::validate_native_catch_handlers(il).is_err() ||
