@@ -2098,6 +2098,8 @@ static bool constant_initializer_image(
     a_type_ptr element;
     a_field_ptr field;
     uint64_t index,count,repeat_end;
+    a_type_ptr repeat_type=nullptr;
+    uint64_t repeat_cursor=0;
   };
   std::vector<frame> stack;
   std::unordered_set<a_constant_ptr> active;
@@ -2147,10 +2149,21 @@ static bool constant_initializer_image(
       if (current->kind==ck_init_repeat) {
         const auto &repeat=current->variant.init_repeat;
         if (work.index>work.count || repeat.count==0 ||
-            repeat.count>work.count-work.index ||
             repeat.multidimensional_aggr_tail_not_repeated ||
             repeat.constant==nullptr) return false;
-        work.repeat_end=work.index+repeat.count;
+        work.repeat_type=work.element;
+        while (!constant_fully_initializes_type(repeat.constant,work.repeat_type)) {
+          if (work.repeat_type->kind!=tk_array) return false;
+          work.repeat_type=checked_native_array_element(work.repeat_type);
+          if (work.repeat_type==nullptr) return false;
+        }
+        const uint64_t stride=work.repeat_type->size;
+        if (stride==0 || work.element->size%stride!=0) return false;
+        const uint64_t per_element=work.element->size/stride;
+        if (repeat.count>(work.count-work.index)*per_element) return false;
+        work.repeat_cursor=work.index*per_element;
+        work.repeat_end=work.repeat_cursor+repeat.count;
+        work.index+=(repeat.count-1)/per_element+1;
         work.step=phase::repeat;
         break;
       }
@@ -2174,16 +2187,16 @@ static bool constant_initializer_image(
       break;
     }
     case phase::repeat: {
-      if (work.index==work.repeat_end) {
+      if (work.repeat_cursor==work.repeat_end) {
         work.current=work.current->next;
         work.step=phase::array_items;
         break;
       }
-      if (work.index>=work.count ||
-          work.index>(bytes.size()-base)/work.element->size) return false;
-      image_value child{work.current->variant.init_repeat.constant,work.element,
-                         base+static_cast<size_t>(work.index*work.element->size)};
-      ++work.index;
+      const uint64_t stride=work.repeat_type->size;
+      if (work.repeat_cursor>(bytes.size()-base)/stride) return false;
+      image_value child{work.current->variant.init_repeat.constant,work.repeat_type,
+                         base+static_cast<size_t>(work.repeat_cursor*stride)};
+      ++work.repeat_cursor;
       push(child);
       break;
     }

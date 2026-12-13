@@ -532,9 +532,15 @@ long m8_bitfields_partial_local(void)
 /* Unnamed bitfields consume storage but not initializer elements. */
 static struct { unsigned a:3; unsigned :5; unsigned b:4; unsigned :0; int c; }
     m8_unnamed_bits = { 5, 9, 37 };
+static int m8_repeat_rows[3][4] = { [0 ... 1] = { [0 ... 3] = 7 }, { 2, 3 } };
+static int m8_repeat_zero[3][4] = { 0 };
 long m8_bitfields_constant_global(void)
 {
-    return m8_bits_constant.first + m8_bits_constant.second +
+    long repeat_sum = 0;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 4; ++j)
+            repeat_sum += (1 + 4*i + j) * (m8_repeat_rows[i][j] + m8_repeat_zero[i][j]);
+    return repeat_sum + m8_bits_constant.first + m8_bits_constant.second +
            m8_bits_constant.negative + m8_bits_constant.fourth +
            m8_bits_constant.fifth + m8_bits_constant.sentinel +
            m8_bits_partial.first + m8_bits_partial.second +
