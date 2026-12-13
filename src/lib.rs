@@ -1326,10 +1326,12 @@ pub struct StatementLabel {
 pub struct StatementSwitchCase {
     pub function: String,
     pub statement_path: String,
-    /// 0=default, 1=integer constant, 2=unsupported (GNU range/dependent).
+    /// 0=default, 1=integer constant, 2=unsupported, 3=inclusive integer range.
     pub status: u32,
     /// Signed i64 bit-carrier retaining unsigned 64-bit switch values.
     pub value: Option<i64>,
+    /// Inclusive upper endpoint, present only for status 3.
+    pub high: Option<i64>,
 }
 
 /// 1=break goto, 2=continue goto, 3=break label, 4=continue label,
@@ -2574,11 +2576,12 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
         53 => {
             let (Some(function),Some(statement_path),Some(status)) =
                 (t(0),t(1),n(2)) else {return;};
-            if status>2 || (status==1)!=fields[3].signed().is_some() {
+            if status>3 || matches!(status,1|3)!=fields[3].signed().is_some() ||
+                (status==3)!=fields[4].signed().is_some() {
                 return;
             }
             output.statement_switch_cases.push(StatementSwitchCase {
-                function,statement_path,status,value:fields[3].signed(),
+                function,statement_path,status,value:fields[3].signed(),high:fields[4].signed(),
             });
         }
         102 => {
