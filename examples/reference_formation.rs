@@ -6,7 +6,7 @@
 //! its absence does NOT prove the absence of source reference semantics.
 //! The callee's EDG-owned formal TypeId is the authority for that distinction.
 //! No reference ABI, object lifetime, or C++ executable lowering is admitted.
-use edgcpp::{compile, graph::Graph};
+use edgcpp::compile;
 
 unsafe extern "C" {
     fn edgcpp_codegen_kind(category: u32, value: u32) -> u32;
@@ -26,7 +26,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if result.status != 0 {
         return Err(format!("EDG compilation failed: status {}", result.status).into());
     }
-    Graph::from_il(&result.il).map_err(|e| format!("invalid EDG graph: {e:?}"))?;
 
     let mut reference_formal = false;
     let mut pointer_formal = false;

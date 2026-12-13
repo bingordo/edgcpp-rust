@@ -1,4 +1,4 @@
-use edgcpp::{compile, Entity};
+use edgcpp::{compile_with_graph, Entity};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
@@ -8,7 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut edg_args = vec!["edgcpfe".to_owned()];
     edg_args.extend(args.into_iter().skip(1));
-    let result = compile(&edg_args).map_err(|e| format!("{e:?}"))?;
+    let (result, graph) = compile_with_graph(&edg_args).map_err(|e| format!("{e:?}"))?;
     println!("EDG status: {}", result.status);
     if result.status != 0 {
         return Err(format!("EDG reported compilation failure: {}", result.status).into());
@@ -413,8 +413,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("reference {} -> {}", expression.function, reference);
         }
     }
-    let graph = edgcpp::graph::Graph::from_il(&result.il)
-        .map_err(|e| format!("Invalid EDG IL graph: {e:?}"))?;
+    let graph = graph.ok_or("missing validated graph for successful compilation")?;
     println!("indexed IL statements={} expressions={}",
              graph.statements.len(), graph.expressions.len());
     // Observe the original native operand trees for a direct call to the
