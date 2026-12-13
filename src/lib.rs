@@ -5406,7 +5406,7 @@ pub fn collect_file_init_identity_associations(
     Ok(associations)
 }
 
-fn validate_complete_native_snapshot(il:&Il) -> Result<graph::Graph,Error> {
+fn validate_complete_native_snapshot(il:&Il, verify_graph:bool) -> Result<Option<graph::Graph>,Error> {
     if il.cpp_language.is_none() ||
        validate_native_c_language_separation(il).is_err() ||
        validate_native_global_materialization_coverage(il).is_err() ||
@@ -5447,7 +5447,11 @@ fn validate_complete_native_snapshot(il:&Il) -> Result<graph::Graph,Error> {
        validate_native_function_declaration_counts(il).is_err() {
         return Err(Error::MalformedCallback);
     }
-    graph::Graph::from_il(il).map_err(|_| Error::MalformedCallback)
+    if verify_graph {
+        graph::Graph::from_il(il).map(Some).map_err(|_| Error::MalformedCallback)
+    } else {
+        Ok(None)
+    }
 }
 
 /// Execute the front end with the supplied command-line arguments.
@@ -5459,16 +5463,20 @@ fn validate_complete_native_snapshot(il:&Il) -> Result<graph::Graph,Error> {
 /// The caller must ensure that the EDG target configuration and input paths
 /// are appropriate for the selected EDG command-line options.
 pub fn compile<S: AsRef<str>>(args: &[S]) -> Result<Compilation, Error> {
-    compile_with_graph(args).map(|(result, _)| result)
+    compile_impl(args, false, false).map(|(result, _)| result)
 }
 
 /// Compile and retain the validated graph for consumers that need it.
 /// Failed EDG compilations return diagnostic IL and no graph.
 pub fn compile_with_graph<S: AsRef<str>>(args: &[S]) -> Result<(Compilation, Option<graph::Graph>), Error> {
-    let (result, graph)=compile_structural_with_graph(args)?;
+    compile_impl(args, true, false)
+}
+
+fn compile_impl<S: AsRef<str>>(args:&[S], need_graph:bool, structural:bool)->Result<(Compilation,Option<graph::Graph>),Error> {
+    let (result, graph)=compile_structural_with_graph(args, need_graph)?;
     // Existing consumers have no detached block lowering contract. Never
     // make a supplemental block silently executable by dropping its effects.
-    if !result.il.native_supplemental_block_nodes.is_empty() {
+    if !structural && !result.il.native_supplemental_block_nodes.is_empty() {
         return Err(Error::MalformedCallback);
     }
     Ok((result, graph))
@@ -5478,17 +5486,21 @@ pub fn compile_with_graph<S: AsRef<str>>(args: &[S]) -> Result<(Compilation, Opt
 /// This is NOT a code-generation admission API; callers must reject or
 /// explicitly implement every detached block before executing the IL.
 pub fn compile_structural<S: AsRef<str>>(args:&[S])->Result<Compilation,Error> {
-    compile_structural_with_graph(args).map(|(result, _)| result)
+    compile_impl(args, false, true).map(|(result, _)| result)
 }
 
-fn compile_structural_with_graph<S: AsRef<str>>(args:&[S])->Result<(Compilation,Option<graph::Graph>),Error> {
+fn compile_structural_with_graph<S: AsRef<str>>(args:&[S], need_graph:bool)->Result<(Compilation,Option<graph::Graph>),Error> {
     let _lock = COMPILER_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     if args.is_empty() { return Err(Error::EmptyArguments); }
     if args.len() > c_int::MAX as usize {
         return Err(Error::TooManyArguments);
     }
-    let cstrings: Vec<CString> = args.iter()
-        .map(|v| CString::new(v.as_ref()).map_err(|_| Error::NulArgument))
+    // Bridge-only runtime flag: never forward it to EDG itself.
+    let verify_graph = need_graph || std::env::var_os("EDG_VERIFY_IL").is_some_and(|v| v == "1") ||
+        args.iter().skip(1).any(|v| v.as_ref() == "--verify-il");
+    let cstrings: Vec<CString> = args.iter().enumerate()
+        .filter(|(i, v)| *i == 0 || v.as_ref() != "--verify-il")
+        .map(|(_, v)| CString::new(v.as_ref()).map_err(|_| Error::NulArgument))
         .collect::<Result<_, _>>()?;
     let mut argv: Vec<*mut c_char> =
         cstrings.iter().map(|s| s.as_ptr() as *mut c_char).collect();
@@ -5506,7 +5518,7 @@ fn compile_structural_with_graph<S: AsRef<str>>(args:&[S])->Result<(Compilation,
     // Failed compilations may provide partial diagnostic snapshots; on
     // success, require every native-mandatory provenance record.
     let graph = if code == 0 {
-        Some(validate_complete_native_snapshot(&collector.il)?)
+        validate_complete_native_snapshot(&collector.il, verify_graph)?
     } else {
         None
     };
@@ -5537,20 +5549,20 @@ mod tests {
     #[test]
     fn native_success_requires_language_mode_provenance() {
         let mut il=Il::default();
-        assert!(matches!(validate_complete_native_snapshot(&il),
+        assert!(matches!(validate_complete_native_snapshot(&il, true),
             Err(Error::MalformedCallback)),
             "missing native event 64 must fail even for empty translation units");
         il.cpp_language=Some(false);
-        validate_complete_native_snapshot(&il)
+        validate_complete_native_snapshot(&il, true)
             .expect("complete empty C translation unit");
         il.cpp_language=Some(true);
-        validate_complete_native_snapshot(&il)
+        validate_complete_native_snapshot(&il, true)
             .expect("complete empty C++ translation unit");
         il.cpp_language=None;
         il.types.push(TypeDef {
             id:TypeId(1),kind:0,related_role:None,related:None,
         });
-        assert!(matches!(validate_complete_native_snapshot(&il),
+        assert!(matches!(validate_complete_native_snapshot(&il, true),
             Err(Error::MalformedCallback)),
             "unrelated records do not replace a language mode event");
     }
@@ -5623,16 +5635,16 @@ mod tests {
             function:"f".into(),parent:None,edge:String::new(),count:2,
         });
         il.statement_attributes.push(attributes("0"));
-        assert!(matches!(validate_complete_native_snapshot(&il),
+        assert!(matches!(validate_complete_native_snapshot(&il, true),
             Err(Error::MalformedCallback)), "missing tail metadata must fail");
         il.statement_attributes.push(attributes("1"));
-        validate_complete_native_snapshot(&il).expect("complete metadata");
+        validate_complete_native_snapshot(&il, true).expect("complete metadata");
         il.statement_attributes.push(attributes("1"));
-        assert!(matches!(validate_complete_native_snapshot(&il),
+        assert!(matches!(validate_complete_native_snapshot(&il, true),
             Err(Error::MalformedCallback)), "duplicate metadata must fail");
         il.statement_attributes.pop();
         il.statement_attributes[1].statement_path="2".into();
-        assert!(matches!(validate_complete_native_snapshot(&il),
+        assert!(matches!(validate_complete_native_snapshot(&il, true),
             Err(Error::MalformedCallback)), "orphan metadata must fail");
     }
 
@@ -6584,15 +6596,22 @@ mod tests {
         ]);
         assert!(matches!(graph::Graph::from_il(&il),
             Err(graph::GraphError::DuplicateSymbol(SymbolId(1)))));
-        assert!(matches!(validate_complete_native_snapshot(&il),
+        assert!(matches!(validate_complete_native_snapshot(&il, true),
             Err(Error::MalformedCallback)));
+    }
+
+    #[test]
+    fn native_snapshot_graph_is_optional() {
+        let il = Il { cpp_language: Some(true), ..Il::default() };
+        assert!(validate_complete_native_snapshot(&il, false).unwrap().is_none());
+        assert!(validate_complete_native_snapshot(&il, true).unwrap().is_some());
     }
 
     #[test]
     fn native_success_accepts_valid_symbol_identity() {
         let mut il = Il { cpp_language: Some(true), ..Il::default() };
         il.symbols.push(Symbol { id: SymbolId(1), kind: 1, name: "routine".into() });
-        validate_complete_native_snapshot(&il)
+        validate_complete_native_snapshot(&il, true)
             .expect("well-formed symbol must be accepted");
     }
 
