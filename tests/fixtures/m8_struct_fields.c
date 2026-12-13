@@ -529,6 +529,9 @@ long m8_bitfields_partial_local(void)
     return v.first + v.second + v.negative + v.fourth +
            v.fifth + v.sentinel;
 }
+/* Unnamed bitfields consume storage but not initializer elements. */
+static struct { unsigned a:3; unsigned :5; unsigned b:4; unsigned :0; int c; }
+    m8_unnamed_bits = { 5, 9, 37 };
 long m8_bitfields_constant_global(void)
 {
     return m8_bits_constant.first + m8_bits_constant.second +
@@ -537,7 +540,8 @@ long m8_bitfields_constant_global(void)
            m8_bits_partial.first + m8_bits_partial.second +
            m8_bits_partial.negative + m8_bits_partial.fourth +
            m8_bits_partial.fifth + m8_bits_partial.sentinel +
-           m8_bitunion_constant.active;
+           m8_bitunion_constant.active + m8_unnamed_bits.a +
+           2*m8_unnamed_bits.b + 3*m8_unnamed_bits.c;
 }
 
 /* M8 SysV AMD64 ABI: plain C structs occupying exactly one INTEGER-class

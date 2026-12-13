@@ -2136,6 +2136,7 @@ static bool constant_initializer_image(
       } else if (type->kind==tk_struct || type->kind==tk_union) {
         work.field=type->variant.class_struct_union.field_list;
         if (!native_next_count(work.field,native_count)) return false;
+        work.field=next_non_empty_initializable_field(work.field);
         work.step=phase::record_items;
       } else return false;
       break;
@@ -2217,7 +2218,8 @@ static bool constant_initializer_image(
       // only one active member is admitted.
       if (type->kind==tk_union && work.current!=nullptr &&
           work.current->kind!=ck_designator) return false;
-      work.field=work.field!=nullptr?work.field->next:nullptr;
+      work.field=work.field!=nullptr
+          ? next_non_empty_initializable_field(work.field->next) : nullptr;
       push(child);
       break;
     }
