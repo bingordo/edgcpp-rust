@@ -4369,14 +4369,30 @@ fn validate_native_constructor_initializer_lists(il:&Il)->Result<(),Error> {
 // An emitted native lifetime always owns a destruction list (possibly
 // empty). Check independent EDG counts rather than accepting any dense
 // prefix of the observed event-41 positions.
-fn validate_native_lifetime_destruction_counts(il:&Il)->Result<(),Error> {
-    use std::collections::{HashMap,HashSet};
-    let mut lifetimes=HashSet::new();
+fn native_lifetime_keys(il:&Il)->Result<HashSet<(SymbolId,u32)>,Error> {
+    let mut keys=HashSet::with_capacity(il.object_lifetimes.len());
     for lifetime in &il.object_lifetimes {
-        if !lifetimes.insert((lifetime.routine,lifetime.id)) {
+        if !keys.insert((lifetime.routine,lifetime.id)) {
             return Err(Error::MalformedCallback);
         }
     }
+    Ok(keys)
+}
+
+fn validate_native_lifetimes(il:&Il)->Result<(),Error> {
+    let keys=native_lifetime_keys(il)?;
+    validate_lifetime_destructions(il,&keys)?;
+    validate_lifetime_children(il,&keys)?;
+    validate_lifetime_owners(il,&keys)
+}
+
+#[cfg(test)]
+fn validate_native_lifetime_destruction_counts(il:&Il)->Result<(),Error> {
+    validate_lifetime_destructions(il,&native_lifetime_keys(il)?)
+}
+
+fn validate_lifetime_destructions(il:&Il,lifetimes:&HashSet<(SymbolId,u32)>)->Result<(),Error> {
+    use std::collections::{HashMap,HashSet};
     let mut witnesses=HashMap::new();
     for proof in &il.native_lifetime_destruction_counts {
         let key=(proof.routine,proof.lifetime);
@@ -4408,14 +4424,13 @@ fn validate_native_lifetime_destruction_counts(il:&Il)->Result<(),Error> {
 // A lifetime child-tree witness is counted by native EDG before the
 // individual child nodes are emitted. A dense observed prefix is not proof
 // that the final native child or an entire tail subtree was retained.
+#[cfg(test)]
 fn validate_native_lifetime_child_counts(il:&Il)->Result<(),Error> {
-    use std::collections::{HashMap,HashSet};
-    let mut lifetimes=HashSet::new();
-    for region in &il.object_lifetimes {
-        if !lifetimes.insert((region.routine,region.id)) {
-            return Err(Error::MalformedCallback);
-        }
-    }
+    validate_lifetime_children(il,&native_lifetime_keys(il)?)
+}
+
+fn validate_lifetime_children(il:&Il,lifetimes:&HashSet<(SymbolId,u32)>)->Result<(),Error> {
+    use std::collections::HashMap;
     let mut witnessed=HashMap::new();
     for proof in &il.native_lifetime_child_counts {
         let owner=(proof.routine,proof.lifetime);
@@ -4425,7 +4440,7 @@ fn validate_native_lifetime_child_counts(il:&Il)->Result<(),Error> {
         }
     }
     if witnessed.len()!=lifetimes.len() {return Err(Error::MalformedCallback);}
-    let mut actual:HashMap<(SymbolId,u32),HashSet<u32>>=HashMap::new();
+    let mut actual:HashMap<(SymbolId,u32),usize>=HashMap::new();
     for region in &il.object_lifetimes {
         let key=(region.routine,region.id);
         let Some(&(_,native_child_edge))=witnessed.get(&key) else {
@@ -4436,14 +4451,15 @@ fn validate_native_lifetime_child_counts(il:&Il)->Result<(),Error> {
                 return Err(Error::MalformedCallback);
             };
             let owner=(region.routine,parent);
-            if parent>=region.id || !lifetimes.contains(&owner) ||
-                !actual.entry(owner).or_default().insert(region.id) {
+            if parent>=region.id || !lifetimes.contains(&owner) {
                 return Err(Error::MalformedCallback);
             }
+            // Lifetime identities were already checked for uniqueness.
+            *actual.entry(owner).or_default()+=1;
         }
     }
     for (owner,(count,_)) in witnessed {
-        if actual.get(&owner).map_or(0,HashSet::len)!=count as usize {
+        if actual.get(&owner).copied().unwrap_or(0)!=count as usize {
             return Err(Error::MalformedCallback);
         }
     }
@@ -4453,7 +4469,12 @@ fn validate_native_lifetime_child_counts(il:&Il)->Result<(),Error> {
 // Defined functions own nullable body/static lifetime roots. Native scope
 // nodes independently own nullable lifetime associations and child lists.
 // This closes the correlated-loss cases that a lifetime-only witness misses.
+#[cfg(test)]
 fn validate_native_lifetime_scope_owners(il:&Il)->Result<(),Error> {
+    validate_lifetime_owners(il,&native_lifetime_keys(il)?)
+}
+
+fn validate_lifetime_owners(il:&Il,lifetimes:&HashSet<(SymbolId,u32)>)->Result<(),Error> {
     use std::collections::{HashMap,HashSet};
     let defined:HashSet<&str>=il.entities.iter().filter_map(|entity|
         match entity {
@@ -4468,11 +4489,6 @@ fn validate_native_lifetime_scope_owners(il:&Il)->Result<(),Error> {
         }
     }
     if routines.len()!=defined.len() {return Err(Error::MalformedCallback);}
-    let lifetimes:HashSet<(SymbolId,u32)>=il.object_lifetimes.iter()
-        .map(|item|(item.routine,item.id)).collect();
-    if lifetimes.len()!=il.object_lifetimes.len() {
-        return Err(Error::MalformedCallback);
-    }
     let mut roots=HashMap::new();
     let mut admitted=HashSet::new();
     for entry in &il.native_lifetime_root_admissions {
@@ -5442,9 +5458,7 @@ fn validate_complete_native_snapshot(il:&Il, verify_graph:bool) -> Result<Option
        validate_supplemental_block_graph(il).is_err() ||
        validate_file_init_identities(il).is_err() ||
        validate_native_constructor_initializer_lists(il).is_err() ||
-       validate_native_lifetime_destruction_counts(il).is_err() ||
-       validate_native_lifetime_child_counts(il).is_err() ||
-       validate_native_lifetime_scope_owners(il).is_err() ||
+       validate_native_lifetimes(il).is_err() ||
        validate_native_function_declaration_counts(il).is_err() {
         return Err(Error::MalformedCallback);
     }
