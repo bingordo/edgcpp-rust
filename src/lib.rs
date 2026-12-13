@@ -4003,36 +4003,34 @@ fn validate_native_statement_attribute_coverage(il:&Il) -> Result<(),Error> {
 fn validate_native_tree_count_coverage(il:&Il)->Result<(),Error> {
     use std::collections::HashMap;
     let mut expression_keys=HashSet::with_capacity(il.expressions.len());
-    let mut child_counts:HashMap<(String,String,String),usize>=HashMap::new();
+    let mut child_counts:HashMap<(&str,&str,&str),usize>=HashMap::new();
     for expr in &il.expressions {
-        let key=(expr.function.clone(),expr.statement_path.clone(),expr.path.clone());
+        let key=(expr.function.as_str(),expr.statement_path.as_str(),expr.path.as_str());
         if !expression_keys.insert(key) {return Err(Error::MalformedCallback);}
         if let Some(parent)=&expr.parent {
-            let parent_key=(expr.function.clone(),expr.statement_path.clone(),parent.clone());
+            let parent_key=(expr.function.as_str(),expr.statement_path.as_str(),parent.as_str());
             *child_counts.entry(parent_key).or_default()+=1;
         }
     }
     let mut expr_proofs=HashSet::new();
     for proof in &il.native_expression_child_counts {
-        let key=(proof.function.clone(),proof.statement_path.clone(),proof.path.clone());
+        let key=(proof.function.as_str(),proof.statement_path.as_str(),proof.path.as_str());
         if !expression_keys.contains(&key) ||
-           !expr_proofs.insert(key.clone()) ||
+           !expr_proofs.insert(key) ||
            child_counts.get(&key).copied().unwrap_or(0)!=proof.count as usize {
             return Err(Error::MalformedCallback);
         }
     }
     if expr_proofs.len()!=expression_keys.len() {return Err(Error::MalformedCallback);}
 
-    type ListKey=(String,Option<String>,String);
-    let mut groups:HashMap<ListKey,Vec<u32>>=HashMap::new();
-    let mut statements=HashSet::new();
+    type ListKey<'a>=(&'a str,Option<&'a str>,&'a str);
+    let mut groups:HashMap<ListKey<'_>,Vec<u32>>=HashMap::new();
     let statement_kinds:HashMap<(&str,&str),u32>=il.statements.iter()
         .map(|stmt| ((stmt.function.as_str(),stmt.path.as_str()),
                       graph::native_statement_kind(stmt.kind))).collect();
     for stmt in &il.statements {
-        statements.insert((stmt.function.as_str(),stmt.path.as_str()));
         let (edge,index)=if let Some(parent)=&stmt.parent {
-            let Some(rest)=stmt.path.strip_prefix(&format!("{parent}.")) else {
+            let Some(rest)=stmt.path.strip_prefix(parent.as_str()).and_then(|rest| rest.strip_prefix('.')) else {
                 return Err(Error::MalformedCallback);
             };
             let Some((edge,index))=rest.rsplit_once('.') else {
@@ -4054,15 +4052,15 @@ fn validate_native_tree_count_coverage(il:&Il)->Result<(),Error> {
             }
             continue;
         }
-        groups.entry((stmt.function.clone(),stmt.parent.clone(),edge.into()))
+        groups.entry((stmt.function.as_str(),stmt.parent.as_deref(),edge))
             .or_default().push(index);
     }
     let mut seen=HashSet::new();
     for proof in &il.native_statement_sibling_counts {
-        let key=(proof.function.clone(),proof.parent.clone(),proof.edge.clone());
-        if !seen.insert(key.clone()) ||
+        let key=(proof.function.as_str(),proof.parent.as_deref(),proof.edge.as_str());
+        if !seen.insert(key) ||
             proof.parent.as_ref().is_some_and(|parent|
-                !statements.contains(&(proof.function.as_str(),parent.as_str()))) {
+                !statement_kinds.contains_key(&(proof.function.as_str(),parent.as_str()))) {
             return Err(Error::MalformedCallback);
         }
         let mut positions=groups.remove(&key).unwrap_or_default();
@@ -4132,7 +4130,7 @@ fn validate_native_tree_count_coverage(il:&Il)->Result<(),Error> {
             if !defined_identities.insert(identity.function.as_str()) {
                 return Err(Error::MalformedCallback);
             }
-            if !seen.contains(&(identity.function.clone(),None,String::new())) {
+            if !seen.contains(&(identity.function.as_str(),None,"")) {
                 return Err(Error::MalformedCallback);
             }
         }
@@ -4154,8 +4152,7 @@ fn validate_native_tree_count_coverage(il:&Il)->Result<(),Error> {
             _ => &[],
         };
         for edge in required {
-            if !seen.contains(&(stmt.function.clone(),Some(stmt.path.clone()),
-                                (*edge).to_owned())) {
+            if !seen.contains(&(stmt.function.as_str(),Some(stmt.path.as_str()),*edge)) {
                 return Err(Error::MalformedCallback);
             }
         }
@@ -4166,7 +4163,7 @@ fn validate_native_tree_count_coverage(il:&Il)->Result<(),Error> {
     for expr in &il.expressions {
         if graph::native_expression_kind(expr.kind)!=4 {continue;}
         let edge=format!("gnu{}",expr.path.replace('.',"_"));
-        if !seen.contains(&(expr.function.clone(),Some(expr.statement_path.clone()),edge)) {
+        if !seen.contains(&(expr.function.as_str(),Some(expr.statement_path.as_str()),edge.as_str())) {
             return Err(Error::MalformedCallback);
         }
     }
