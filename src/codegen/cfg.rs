@@ -47,8 +47,8 @@ enum Stmt {
     /// A destination in the current function, not a separate frontend CFG.
     Label(crate::SymbolId),
     /// Integer-switch arms use EDG's original C case constants.
-    Switch(Expr,Vec<Stmt>),
-    Case(Option<i64>),
+    Switch(Expr,Vec<Stmt>,CAbiInt),
+    Case(Option<(i64,i64)>),
     BreakSwitch,
 }
 struct Routine {
@@ -552,8 +552,9 @@ fn lower(
             Ok(vec![Stmt::For { init, condition, increment, body }])
         }
         13 => {
-            let selector=expr(node.expression.ok_or_else(||
-                invalid("switch has no selector expression"))?)?;
+            let selector_id=node.expression.ok_or_else(|| invalid("switch has no selector expression"))?;
+            let selector_ty=promoted_integer_type(integer_expression_type(il,graph,selector_id)?);
+            let selector=expr(selector_id)?;
             let children:Vec<_>=node.children.iter().copied()
                 .filter(|&child|!is_gnu_child(graph,child,path)).collect();
             if children.len()!=1 ||
@@ -565,17 +566,17 @@ fn lower(
             // Initial scope: flat case/default labels of a compound body;
             // every other layout must fail clearly until its CFG entry
             // semantics have been checked.
-            check_switch_segments(&body)?;
-            Ok(vec![Stmt::Switch(selector,body)])
+            check_switch_segments(&body,selector_ty)?;
+            Ok(vec![Stmt::Switch(selector,body,selector_ty)])
         }
         14 => {
             let cases:Vec<_>=il.statement_switch_cases.iter()
                 .filter(|c|c.function==*function && c.statement_path==*path)
                 .collect();
-            if cases.len()!=1 || matches!(cases[0].status,2|3) {
+            if cases.len()!=1 || cases[0].status==2 {
                 return Err(invalid("unsupported switch case value/range"));
             }
-            Ok(vec![Stmt::Case(cases[0].value)])
+            Ok(vec![Stmt::Case(cases[0].value.map(|low|(low,cases[0].high.unwrap_or(low))))])
         }
         10 | 11 => {
             let sem = semantic(1, node.data.kind);
@@ -718,19 +719,31 @@ fn check_expr(e: &Expr, vars: &mut HashSet<usize>, params: usize) -> Result<(), 
 }
 /// Extract cases from a flat switch body. Do not accidentally treat case
 /// labels within nested if/loops as ordinary sequential statements.
-fn check_switch_segments(body:&[Stmt]) -> Result<Vec<(Option<i64>,Vec<Stmt>)>,CodegenError> {
-    let mut segments:Vec<(Option<i64>,Vec<Stmt>)>=Vec::new();
-    let mut seen=HashSet::new();
+fn case_bits(value:i64,ty:CAbiInt)->i64 {
+    let shift=64-u32::from(ty.bits);
+    if ty.signed { (value << shift) >> shift }
+    else { (((value as u64) << shift) >> shift) as i64 }
+}
+fn case_order(value:i64,ty:CAbiInt)->i128 {
+    let value=case_bits(value,ty);
+    if ty.signed {i128::from(value)} else {i128::from(value as u64)}
+}
+fn check_switch_segments(body:&[Stmt],ty:CAbiInt) -> Result<Vec<(Option<(i64,i64)>,Vec<Stmt>)>,CodegenError> {
+    let mut segments=Vec::new();
+    let mut intervals=Vec::new();
     let mut has_default=false;
     for stmt in body {
         match stmt {
             Stmt::Case(value) => {
-                if let Some(value)=value {
-                    if !seen.insert(*value) {return Err(invalid("duplicate switch case"));}
+                if let Some((low,high))=value {
+                    let low=case_order(*low,ty);
+                    let high=case_order(*high,ty);
+                    if low>high {return Err(invalid("reversed switch case interval"));}
+                    intervals.push((low,high));
                 } else if has_default {
                     return Err(invalid("duplicate switch default"));
                 } else {has_default=true;}
-                segments.push((*value,Vec::new()));
+                segments.push((value.map(|(low,high)|(case_bits(low,ty),case_bits(high,ty))),Vec::new()));
             }
             // Nested switches have their own case tables and break targets;
             // their internal case labels must never be confused with the
@@ -761,6 +774,10 @@ fn check_switch_segments(body:&[Stmt]) -> Result<Vec<(Option<i64>,Vec<Stmt>)>,Co
                 }
             }
         }
+    }
+    intervals.sort_unstable();
+    if intervals.windows(2).any(|pair|pair[0].1>=pair[1].0) {
+        return Err(invalid("overlapping switch cases"));
     }
     Ok(segments)
 }
@@ -827,7 +844,7 @@ fn source_labels(body:&[Stmt]) -> Result<Vec<crate::SymbolId>,CodegenError> {
                 }
                 Stmt::While(_,body) | Stmt::DoWhile(body,_) =>
                     visit(body,defs,refs,true,true)?,
-                Stmt::Switch(_,body) =>
+                Stmt::Switch(_,body,_) =>
                     visit(body,defs,refs,true,in_loop)?,
                 Stmt::For{init,increment,body,..} => {
                     visit(init,defs,refs,true,true)?;
@@ -864,9 +881,9 @@ fn check(
             Stmt::Goto(_) => live=false,
             Stmt::Case(_) => return Err(invalid("switch case outside switch")),
             Stmt::BreakSwitch => {live=false;}
-            Stmt::Switch(selector,body) => {
+            Stmt::Switch(selector,body,selector_ty) => {
                 check_expr(selector,vars,params)?;
-                let segments=check_switch_segments(body)?;
+                let segments=check_switch_segments(body,*selector_ty)?;
                 let has_default=segments.iter().any(|(value,_)|value.is_none());
                 let mut last_fallthrough=false;
                 for (_,chunk) in &segments {
@@ -3188,7 +3205,7 @@ fn lower_qualified_initializers(
                 lower_qualified_initializers(no,locals,il)?;
             }
             Stmt::While(_,inner) | Stmt::DoWhile(inner,_) |
-            Stmt::Switch(_,inner) =>
+            Stmt::Switch(_,inner,_) =>
                 lower_qualified_initializers(inner,locals,il)?,
             Stmt::For {init,increment,body,..} => {
                 lower_qualified_initializers(init,locals,il)?;
@@ -3373,7 +3390,8 @@ fn addressed_stmt(body:&[Stmt],found:&mut AddressedStorage) {
                 addressed_stmt(a,found); addressed_stmt(b,found); },
             Stmt::While(c,body) | Stmt::DoWhile(body,c) =>
                 { addressed_expr(c,found); addressed_stmt(body,found); },
-            Stmt::Switch(selector,body) => {
+            Stmt::Switch(selector,body,selector_ty) => {
+                let _=selector_ty;
                 addressed_expr(selector,found);
                 addressed_stmt(body,found);
             }
@@ -4011,7 +4029,7 @@ fn local_constant_images(body:&[Stmt])->HashSet<&[u8]> {
                     images.insert(bytes.as_slice());
                 }
                 Stmt::If(_,yes,no)=>{pending.push(yes);pending.push(no);}
-                Stmt::While(_,body)|Stmt::DoWhile(body,_)|Stmt::Switch(_,body)=>{
+                Stmt::While(_,body)|Stmt::DoWhile(body,_)|Stmt::Switch(_,body,_)=>{
                     pending.push(body);
                 }
                 Stmt::For{init,body,increment,..}=>{
@@ -4179,18 +4197,30 @@ fn emit_body(
                 live=false;
             }
             Stmt::Case(_) => return Err(invalid("case label outside switch dispatcher")),
-            Stmt::Switch(selector,body) => {
-                let cases=check_switch_segments(body)?;
+            Stmt::Switch(selector,body,selector_ty) => {
+                let cases=check_switch_segments(body,*selector_ty)?;
                 let exit=fb.create_block();
                 let blocks:Vec<Block>=(0..cases.len()).map(|_|
                     fb.create_block()).collect();
                 // Evaluate C's switch selector exactly once.
                 let selector=emit_expr(selector,fb,args,vars,globals,stack,local_types,calls)?;
+                let selector=normalize_c_value(fb,selector,*selector_ty);
                 let default=cases.iter().position(|(v,_)|v.is_none());
                 for (idx,(value,_)) in cases.iter().enumerate() {
-                    let Some(value)=value else {continue;};
+                    let Some((low,high))=value else {continue;};
                     let next=fb.create_block();
-                    let match_case=fb.ins().icmp_imm(IntCC::Equal,selector,*value);
+                    let match_case=if low==high {
+                        fb.ins().icmp_imm(IntCC::Equal,selector,*low)
+                    } else {
+                        let (ge,le)=if selector_ty.signed {
+                            (IntCC::SignedGreaterThanOrEqual,IntCC::SignedLessThanOrEqual)
+                        } else {
+                            (IntCC::UnsignedGreaterThanOrEqual,IntCC::UnsignedLessThanOrEqual)
+                        };
+                        let a=fb.ins().icmp_imm(ge,selector,*low);
+                        let b=fb.ins().icmp_imm(le,selector,*high);
+                        fb.ins().band(a,b)
+                    };
                     fb.ins().brif(match_case,blocks[idx],&[],next,&[]);
                     fb.switch_to_block(next);
                     fb.seal_block(next);
@@ -7158,5 +7188,22 @@ mod audit_deep_singleton_record_layout_tests {
         assert_eq!(byte_size(&il,outer).unwrap(),164);
         assert!(!has_native_bitfield(&il,outer,0).unwrap());
         assert_eq!(flattened_copy_fields(&il,outer).unwrap().len(),41);
+    }
+}
+
+#[cfg(test)]
+mod switch_interval_tests {
+    use super::*;
+    #[test]
+    fn intervals_keep_source_order_and_check_unsigned_overlap() {
+        let ty=CAbiInt{bits:64,signed:false,is_bool:false};
+        let body=[Stmt::Case(Some((-4,-1))),Stmt::Case(Some((1,5))),Stmt::Case(None)];
+        let segments=check_switch_segments(&body,ty).unwrap();
+        assert_eq!(segments[0].0,Some((-4,-1)));
+        assert_eq!(segments[1].0,Some((1,5)));
+        assert!(check_switch_segments(&[Stmt::Case(Some((-4,-1))),Stmt::Case(Some((-2,-2)))],ty).is_err());
+        assert!(check_switch_segments(&[Stmt::Case(Some((-1,0)))],ty).is_err());
+        let signed=CAbiInt{signed:true,..ty};
+        assert!(check_switch_segments(&[Stmt::Case(Some((-1,0)))],signed).is_ok());
     }
 }
