@@ -3982,13 +3982,11 @@ fn validate_native_call_dispatch_coverage(il:&Il)->Result<(),&'static str> {
 /// boundary also covers required type details and relationship edges.
 // Successful native compilations must retain exactly one attributes event
 // for each statement, including compiler-synthesized for increments.
-fn validate_native_statement_attribute_coverage(il:&Il) -> Result<(),Error> {
-    let statements: HashSet<_> = il.statements.iter()
-        .map(|s| (s.function.as_str(), s.path.as_str())).collect();
+fn validate_native_statement_attribute_coverage(il:&Il, statements:&std::collections::HashMap<(&str,&str),u32>) -> Result<(),Error> {
     let mut attributes = HashSet::with_capacity(il.statement_attributes.len());
     for attr in &il.statement_attributes {
         let key = (attr.function.as_str(), attr.statement_path.as_str());
-        if !statements.contains(&key) || !attributes.insert(key) {
+        if !statements.contains_key(&key) || !attributes.insert(key) {
             return Err(Error::MalformedCallback);
         }
     }
@@ -4000,39 +3998,45 @@ fn validate_native_statement_attribute_coverage(il:&Il) -> Result<(),Error> {
 
 // Native count proofs must be independent of the events whose completeness
 // they establish; never infer the expected length from the received tail.
+#[cfg(test)]
 fn validate_native_tree_count_coverage(il:&Il)->Result<(),Error> {
+    validate_native_tree_counts(il, false)
+}
+
+fn validate_native_tree_counts(il:&Il, check_attributes:bool)->Result<(),Error> {
     use std::collections::HashMap;
     let mut expression_keys=HashSet::with_capacity(il.expressions.len());
-    let mut child_counts:HashMap<(String,String,String),usize>=HashMap::new();
+    let mut child_counts:HashMap<(&str,&str,&str),usize>=HashMap::new();
     for expr in &il.expressions {
-        let key=(expr.function.clone(),expr.statement_path.clone(),expr.path.clone());
+        let key=(expr.function.as_str(),expr.statement_path.as_str(),expr.path.as_str());
         if !expression_keys.insert(key) {return Err(Error::MalformedCallback);}
         if let Some(parent)=&expr.parent {
-            let parent_key=(expr.function.clone(),expr.statement_path.clone(),parent.clone());
+            let parent_key=(expr.function.as_str(),expr.statement_path.as_str(),parent.as_str());
             *child_counts.entry(parent_key).or_default()+=1;
         }
     }
     let mut expr_proofs=HashSet::new();
     for proof in &il.native_expression_child_counts {
-        let key=(proof.function.clone(),proof.statement_path.clone(),proof.path.clone());
+        let key=(proof.function.as_str(),proof.statement_path.as_str(),proof.path.as_str());
         if !expression_keys.contains(&key) ||
-           !expr_proofs.insert(key.clone()) ||
+           !expr_proofs.insert(key) ||
            child_counts.get(&key).copied().unwrap_or(0)!=proof.count as usize {
             return Err(Error::MalformedCallback);
         }
     }
     if expr_proofs.len()!=expression_keys.len() {return Err(Error::MalformedCallback);}
 
-    type ListKey=(String,Option<String>,String);
-    let mut groups:HashMap<ListKey,Vec<u32>>=HashMap::new();
-    let mut statements=HashSet::new();
+    type ListKey<'a>=(&'a str,Option<&'a str>,&'a str);
+    let mut groups:HashMap<ListKey<'_>,Vec<u32>>=HashMap::new();
     let statement_kinds:HashMap<(&str,&str),u32>=il.statements.iter()
         .map(|stmt| ((stmt.function.as_str(),stmt.path.as_str()),
                       graph::native_statement_kind(stmt.kind))).collect();
+    if check_attributes {
+        validate_native_statement_attribute_coverage(il, &statement_kinds)?;
+    }
     for stmt in &il.statements {
-        statements.insert((stmt.function.as_str(),stmt.path.as_str()));
         let (edge,index)=if let Some(parent)=&stmt.parent {
-            let Some(rest)=stmt.path.strip_prefix(&format!("{parent}.")) else {
+            let Some(rest)=stmt.path.strip_prefix(parent.as_str()).and_then(|rest| rest.strip_prefix('.')) else {
                 return Err(Error::MalformedCallback);
             };
             let Some((edge,index))=rest.rsplit_once('.') else {
@@ -4054,15 +4058,15 @@ fn validate_native_tree_count_coverage(il:&Il)->Result<(),Error> {
             }
             continue;
         }
-        groups.entry((stmt.function.clone(),stmt.parent.clone(),edge.into()))
+        groups.entry((stmt.function.as_str(),stmt.parent.as_deref(),edge))
             .or_default().push(index);
     }
     let mut seen=HashSet::new();
     for proof in &il.native_statement_sibling_counts {
-        let key=(proof.function.clone(),proof.parent.clone(),proof.edge.clone());
-        if !seen.insert(key.clone()) ||
+        let key=(proof.function.as_str(),proof.parent.as_deref(),proof.edge.as_str());
+        if !seen.insert(key) ||
             proof.parent.as_ref().is_some_and(|parent|
-                !statements.contains(&(proof.function.as_str(),parent.as_str()))) {
+                !statement_kinds.contains_key(&(proof.function.as_str(),parent.as_str()))) {
             return Err(Error::MalformedCallback);
         }
         let mut positions=groups.remove(&key).unwrap_or_default();
@@ -4132,7 +4136,7 @@ fn validate_native_tree_count_coverage(il:&Il)->Result<(),Error> {
             if !defined_identities.insert(identity.function.as_str()) {
                 return Err(Error::MalformedCallback);
             }
-            if !seen.contains(&(identity.function.clone(),None,String::new())) {
+            if !seen.contains(&(identity.function.as_str(),None,"")) {
                 return Err(Error::MalformedCallback);
             }
         }
@@ -4154,8 +4158,7 @@ fn validate_native_tree_count_coverage(il:&Il)->Result<(),Error> {
             _ => &[],
         };
         for edge in required {
-            if !seen.contains(&(stmt.function.clone(),Some(stmt.path.clone()),
-                                (*edge).to_owned())) {
+            if !seen.contains(&(stmt.function.as_str(),Some(stmt.path.as_str()),*edge)) {
                 return Err(Error::MalformedCallback);
             }
         }
@@ -4166,7 +4169,7 @@ fn validate_native_tree_count_coverage(il:&Il)->Result<(),Error> {
     for expr in &il.expressions {
         if graph::native_expression_kind(expr.kind)!=4 {continue;}
         let edge=format!("gnu{}",expr.path.replace('.',"_"));
-        if !seen.contains(&(expr.function.clone(),Some(expr.statement_path.clone()),edge)) {
+        if !seen.contains(&(expr.function.as_str(),Some(expr.statement_path.as_str()),edge.as_str())) {
             return Err(Error::MalformedCallback);
         }
     }
@@ -4206,27 +4209,26 @@ fn validate_native_child_witnesses<K:Eq+std::hash::Hash+Clone>(
 fn validate_native_supplemental_child_counts(il:&Il)->Result<(),Error> {
     validate_native_child_witnesses(
         il.control_expressions.iter().map(|e|{
-            let identity=|p:&str| (e.function.clone(),e.statement_path.clone(),e.role,p.to_owned());
-            (identity(&e.path),e.parent.as_deref().map(identity))
+            ((e.function.as_str(),e.statement_path.as_str(),e.role,e.path.as_str()),
+             e.parent.as_deref().map(|p|(e.function.as_str(),e.statement_path.as_str(),e.role,p)))
         }),
         il.native_control_child_counts.iter().map(|p|
-            ((p.function.clone(),p.statement_path.clone(),p.role,p.path.clone()),p.count))
+            ((p.function.as_str(),p.statement_path.as_str(),p.role,p.path.as_str()),p.count))
     )?;
     validate_native_child_witnesses(
         il.initializer_expressions.iter().map(|e|{
-            let identity=|p:&str|(e.owner,p.to_owned());
-            (identity(&e.path),e.parent.as_deref().map(identity))
+            ((e.owner,e.path.as_str()),e.parent.as_deref().map(|p|(e.owner,p)))
         }),
         il.native_initializer_child_counts.iter().map(|p|
-            ((p.owner,p.path.clone()),p.count))
+            ((p.owner,p.path.as_str()),p.count))
     )?;
     validate_native_child_witnesses(
         il.constructor_initializer_expressions.iter().map(|e|{
-            let identity=|p:&str|(e.routine,e.position,p.to_owned());
-            (identity(&e.path),e.parent.as_deref().map(identity))
+            ((e.routine,e.position,e.path.as_str()),
+             e.parent.as_deref().map(|p|(e.routine,e.position,p)))
         }),
         il.native_constructor_child_counts.iter().map(|p|
-            ((p.routine,p.position,p.path.clone()),p.count))
+            ((p.routine,p.position,p.path.as_str()),p.count))
     )
 }
 
@@ -4321,23 +4323,36 @@ fn validate_native_supplemental_root_admission(il:&Il)->Result<(),Error> {
 // EDG constructor-initializer list cardinality is independent of the
 // initializer entry emissions: a missing last event-20/91 pair is not
 // detectable from dense observed positions alone.
-fn validate_native_constructor_initializer_lists(il:&Il)->Result<(),Error> {
-    use std::collections::{HashMap,HashSet};
+fn native_defined_routines(il:&Il)->Result<HashSet<SymbolId>,Error> {
     let defined:HashSet<&str>=il.entities.iter().filter_map(|entity|
         match entity {
-            Entity::Routine{name,has_definition:true} => Some(name.as_str()),
+            Entity::Routine{name,has_definition:true}=>Some(name.as_str()),
             _=>None,
         }).collect();
-    let mut defined_routines=HashSet::new();
+    let mut routines=HashSet::new();
     for identity in &il.routine_identities {
         if defined.contains(identity.function.as_str()) &&
-            !defined_routines.insert(identity.routine) {
+            !routines.insert(identity.routine) {
             return Err(Error::MalformedCallback);
         }
     }
-    // Defined-name/identity coverage is also checked by
-    // validate_native_tree_count_coverage.
-    if defined_routines.len()!=defined.len() {return Err(Error::MalformedCallback);}
+    if routines.len()!=defined.len() {return Err(Error::MalformedCallback);}
+    Ok(routines)
+}
+
+fn native_scope_keys(il:&Il)->Result<HashSet<(SymbolId,u32)>,Error> {
+    let scopes:HashSet<_>=il.local_scopes.iter().map(|s|(s.routine,s.id)).collect();
+    if scopes.len()!=il.local_scopes.len() {return Err(Error::MalformedCallback);}
+    Ok(scopes)
+}
+
+#[cfg(test)]
+fn validate_native_constructor_initializer_lists(il:&Il)->Result<(),Error> {
+    validate_constructor_lists(il,&native_defined_routines(il)?)
+}
+
+fn validate_constructor_lists(il:&Il,defined_routines:&HashSet<SymbolId>)->Result<(),Error> {
+    use std::collections::HashMap;
     let mut proofs=HashMap::new();
     for witness in &il.native_constructor_initializer_counts {
         if !defined_routines.contains(&witness.routine) ||
@@ -4367,14 +4382,30 @@ fn validate_native_constructor_initializer_lists(il:&Il)->Result<(),Error> {
 // An emitted native lifetime always owns a destruction list (possibly
 // empty). Check independent EDG counts rather than accepting any dense
 // prefix of the observed event-41 positions.
-fn validate_native_lifetime_destruction_counts(il:&Il)->Result<(),Error> {
-    use std::collections::{HashMap,HashSet};
-    let mut lifetimes=HashSet::new();
+fn native_lifetime_keys(il:&Il)->Result<HashSet<(SymbolId,u32)>,Error> {
+    let mut keys=HashSet::with_capacity(il.object_lifetimes.len());
     for lifetime in &il.object_lifetimes {
-        if !lifetimes.insert((lifetime.routine,lifetime.id)) {
+        if !keys.insert((lifetime.routine,lifetime.id)) {
             return Err(Error::MalformedCallback);
         }
     }
+    Ok(keys)
+}
+
+fn validate_native_lifetimes(il:&Il,routines:&HashSet<SymbolId>,scopes:&HashSet<(SymbolId,u32)>)->Result<(),Error> {
+    let keys=native_lifetime_keys(il)?;
+    validate_lifetime_destructions(il,&keys)?;
+    validate_lifetime_children(il,&keys)?;
+    validate_lifetime_owners(il,&keys,routines,scopes)
+}
+
+#[cfg(test)]
+fn validate_native_lifetime_destruction_counts(il:&Il)->Result<(),Error> {
+    validate_lifetime_destructions(il,&native_lifetime_keys(il)?)
+}
+
+fn validate_lifetime_destructions(il:&Il,lifetimes:&HashSet<(SymbolId,u32)>)->Result<(),Error> {
+    use std::collections::{HashMap,HashSet};
     let mut witnesses=HashMap::new();
     for proof in &il.native_lifetime_destruction_counts {
         let key=(proof.routine,proof.lifetime);
@@ -4406,14 +4437,13 @@ fn validate_native_lifetime_destruction_counts(il:&Il)->Result<(),Error> {
 // A lifetime child-tree witness is counted by native EDG before the
 // individual child nodes are emitted. A dense observed prefix is not proof
 // that the final native child or an entire tail subtree was retained.
+#[cfg(test)]
 fn validate_native_lifetime_child_counts(il:&Il)->Result<(),Error> {
-    use std::collections::{HashMap,HashSet};
-    let mut lifetimes=HashSet::new();
-    for region in &il.object_lifetimes {
-        if !lifetimes.insert((region.routine,region.id)) {
-            return Err(Error::MalformedCallback);
-        }
-    }
+    validate_lifetime_children(il,&native_lifetime_keys(il)?)
+}
+
+fn validate_lifetime_children(il:&Il,lifetimes:&HashSet<(SymbolId,u32)>)->Result<(),Error> {
+    use std::collections::HashMap;
     let mut witnessed=HashMap::new();
     for proof in &il.native_lifetime_child_counts {
         let owner=(proof.routine,proof.lifetime);
@@ -4423,7 +4453,7 @@ fn validate_native_lifetime_child_counts(il:&Il)->Result<(),Error> {
         }
     }
     if witnessed.len()!=lifetimes.len() {return Err(Error::MalformedCallback);}
-    let mut actual:HashMap<(SymbolId,u32),HashSet<u32>>=HashMap::new();
+    let mut actual:HashMap<(SymbolId,u32),usize>=HashMap::new();
     for region in &il.object_lifetimes {
         let key=(region.routine,region.id);
         let Some(&(_,native_child_edge))=witnessed.get(&key) else {
@@ -4434,14 +4464,15 @@ fn validate_native_lifetime_child_counts(il:&Il)->Result<(),Error> {
                 return Err(Error::MalformedCallback);
             };
             let owner=(region.routine,parent);
-            if parent>=region.id || !lifetimes.contains(&owner) ||
-                !actual.entry(owner).or_default().insert(region.id) {
+            if parent>=region.id || !lifetimes.contains(&owner) {
                 return Err(Error::MalformedCallback);
             }
+            // Lifetime identities were already checked for uniqueness.
+            *actual.entry(owner).or_default()+=1;
         }
     }
     for (owner,(count,_)) in witnessed {
-        if actual.get(&owner).map_or(0,HashSet::len)!=count as usize {
+        if actual.get(&owner).copied().unwrap_or(0)!=count as usize {
             return Err(Error::MalformedCallback);
         }
     }
@@ -4451,26 +4482,13 @@ fn validate_native_lifetime_child_counts(il:&Il)->Result<(),Error> {
 // Defined functions own nullable body/static lifetime roots. Native scope
 // nodes independently own nullable lifetime associations and child lists.
 // This closes the correlated-loss cases that a lifetime-only witness misses.
+#[cfg(test)]
 fn validate_native_lifetime_scope_owners(il:&Il)->Result<(),Error> {
-    use std::collections::{HashMap,HashSet};
-    let defined:HashSet<&str>=il.entities.iter().filter_map(|entity|
-        match entity {
-            Entity::Routine{name,has_definition:true}=>Some(name.as_str()),
-            _=>None,
-        }).collect();
-    let mut routines=HashSet::new();
-    for identity in &il.routine_identities {
-        if defined.contains(identity.function.as_str()) &&
-            !routines.insert(identity.routine) {
-            return Err(Error::MalformedCallback);
-        }
-    }
-    if routines.len()!=defined.len() {return Err(Error::MalformedCallback);}
-    let lifetimes:HashSet<(SymbolId,u32)>=il.object_lifetimes.iter()
-        .map(|item|(item.routine,item.id)).collect();
-    if lifetimes.len()!=il.object_lifetimes.len() {
-        return Err(Error::MalformedCallback);
-    }
+    validate_lifetime_owners(il,&native_lifetime_keys(il)?,&native_defined_routines(il)?,&native_scope_keys(il)?)
+}
+
+fn validate_lifetime_owners(il:&Il,lifetimes:&HashSet<(SymbolId,u32)>,routines:&HashSet<SymbolId>,scope_keys:&HashSet<(SymbolId,u32)>)->Result<(),Error> {
+    use std::collections::HashMap;
     let mut roots=HashMap::new();
     let mut admitted=HashSet::new();
     for entry in &il.native_lifetime_root_admissions {
@@ -4486,11 +4504,6 @@ fn validate_native_lifetime_scope_owners(il:&Il)->Result<(),Error> {
     }
     if roots.len()!=routines.len() {return Err(Error::MalformedCallback);}
 
-    let scope_keys:HashSet<(SymbolId,u32)>=il.local_scopes.iter()
-        .map(|s|(s.routine,s.id)).collect();
-    if scope_keys.len()!=il.local_scopes.len() {
-        return Err(Error::MalformedCallback);
-    }
     let mut root_scopes=HashSet::new();
     for scope in &il.local_scopes {
         if !routines.contains(&scope.routine) ||
@@ -4500,7 +4513,7 @@ fn validate_native_lifetime_scope_owners(il:&Il)->Result<(),Error> {
             return Err(Error::MalformedCallback);
         }
     }
-    if root_scopes!=routines {return Err(Error::MalformedCallback);}
+    if &root_scopes!=routines {return Err(Error::MalformedCallback);}
 
     let mut scope_admission=HashMap::new();
     for witness in &il.native_scope_lifetime_admissions {
@@ -4571,22 +4584,13 @@ fn validate_native_lifetime_scope_owners(il:&Il)->Result<(),Error> {
 
 // Compare EDG-source counts against every event-29 parameter and event-31
 // local declaration; a dense observed prefix alone cannot prove completeness.
+#[cfg(test)]
 fn validate_native_function_declaration_counts(il:&Il)->Result<(),Error> {
-    use std::collections::{HashMap,HashSet};
-    let defined:HashSet<&str>=il.entities.iter().filter_map(|entity|
-        match entity {
-            Entity::Routine{name,has_definition:true}=>Some(name.as_str()),
-            _=>None,
-        }).collect();
-    let mut routines=HashSet::new();
-    for identity in &il.routine_identities {
-        if defined.contains(identity.function.as_str()) &&
-            !routines.insert(identity.routine) {
-            return Err(Error::MalformedCallback);
-        }
-    }
-    if routines.len()!=defined.len() {return Err(Error::MalformedCallback);}
+    validate_function_declarations(il,&native_defined_routines(il)?,&native_scope_keys(il)?)
+}
 
+fn validate_function_declarations(il:&Il,routines:&HashSet<SymbolId>,scopes:&HashSet<(SymbolId,u32)>)->Result<(),Error> {
+    use std::collections::HashMap;
     let mut parameter_proofs=HashMap::new();
     for proof in &il.native_function_parameter_counts {
         if !routines.contains(&proof.routine) ||
@@ -4629,9 +4633,6 @@ fn validate_native_function_declaration_counts(il:&Il)->Result<(),Error> {
         }
     }
 
-    let scopes:HashSet<(SymbolId,u32)>=il.local_scopes.iter()
-        .map(|scope|(scope.routine,scope.id)).collect();
-    if scopes.len()!=il.local_scopes.len() {return Err(Error::MalformedCallback);}
     let mut local_proofs=HashMap::new();
     for proof in &il.native_scope_local_counts {
         let key=(proof.routine,proof.scope);
@@ -5425,8 +5426,7 @@ fn validate_complete_native_snapshot(il:&Il, verify_graph:bool) -> Result<Option
        validate_virtual_receiver_reuses(il).is_err() ||
        validate_virtual_entry_index_selections(il).is_err() ||
        validate_virtual_vptr_receiver_pairs(il).is_err() ||
-       validate_native_statement_attribute_coverage(il).is_err() ||
-       validate_native_tree_count_coverage(il).is_err() ||
+       validate_native_tree_counts(il, true).is_err() ||
        validate_native_supplemental_child_counts(il).is_err() ||
        retained_eh::checked_retained_eh_actions(il).is_err() ||
        retained_eh::validate_native_catch_handlers(il).is_err() ||
@@ -5439,14 +5439,14 @@ fn validate_complete_native_snapshot(il:&Il, verify_graph:bool) -> Result<Option
        validate_dynamic_init_identities(il).is_err() ||
        validate_initializer_exec_trees(il).is_err() ||
        validate_supplemental_block_graph(il).is_err() ||
-       validate_file_init_identities(il).is_err() ||
-       validate_native_constructor_initializer_lists(il).is_err() ||
-       validate_native_lifetime_destruction_counts(il).is_err() ||
-       validate_native_lifetime_child_counts(il).is_err() ||
-       validate_native_lifetime_scope_owners(il).is_err() ||
-       validate_native_function_declaration_counts(il).is_err() {
+       validate_file_init_identities(il).is_err() {
         return Err(Error::MalformedCallback);
     }
+    let routines=native_defined_routines(il)?;
+    let scopes=native_scope_keys(il)?;
+    validate_constructor_lists(il,&routines)?;
+    validate_native_lifetimes(il,&routines,&scopes)?;
+    validate_function_declarations(il,&routines,&scopes)?;
     if verify_graph {
         graph::Graph::from_il(il).map(Some).map_err(|_| Error::MalformedCallback)
     } else {
