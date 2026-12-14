@@ -5482,7 +5482,15 @@ fn compile_impl<S: AsRef<str>>(args:&[S], need_graph:bool, structural:bool)->Res
     // Existing consumers have no detached block lowering contract. Never
     // make a supplemental block silently executable by dropping its effects.
     if !structural && !result.il.native_supplemental_block_nodes.is_empty() {
-        eprintln!("EDG snapshot rejected: detached supplemental blocks");
+        let first = &result.il.native_supplemental_block_nodes[0];
+        eprintln!("EDG snapshot rejected: unsupported supplemental statement expression: {:?}", first.owner);
+        // Dump only the first offending owned subtree, not the translation unit.
+        for node in result.il.native_supplemental_block_nodes.iter()
+            .filter(|node| node.owner == first.owner) {
+            eprintln!("  IL {} parent={:?} edge={} category={} kind={} op={:?} type={:?} symbol={:?} integer={:?} children={} flags={:#x}",
+                node.path, node.parent, node.edge, node.category, node.kind,
+                node.operator, node.ty, node.symbol, node.integer, node.count, node.flags);
+        }
         return Err(Error::MalformedCallback);
     }
     Ok((result, graph))
