@@ -5411,48 +5411,49 @@ pub fn collect_file_init_identity_associations(
 }
 
 fn validate_complete_native_snapshot(il:&Il, verify_graph:bool) -> Result<Option<graph::Graph>,Error> {
+    macro_rules! failed { ($check:expr) => {{ let failed = $check.is_err(); if failed { eprintln!("EDG snapshot rejected: {}", stringify!($check)); } failed }}; }
     if il.cpp_language.is_none() ||
-       validate_native_c_language_separation(il).is_err() ||
-       validate_native_global_materialization_coverage(il).is_err() ||
-       graph::Graph::validate_native_type_detail_coverage(il).is_err() ||
-       graph::Graph::validate_native_type_edge_coverage(il).is_err() ||
-       graph::Graph::validate_native_routine_signature_coverage(il).is_err() ||
-       graph::Graph::validate_native_class_admission_coverage(il).is_err() ||
-       graph::Graph::validate_native_record_shape_coverage(il).is_err() ||
-       graph::Graph::validate_native_type_layout_coverage(il).is_err() ||
-       graph::Graph::validate_native_scalar_metadata_coverage(il).is_err() ||
-       validate_native_scope_dynamic_initializer_coverage(il).is_err() ||
-       validate_native_call_target_coverage(il).is_err() ||
-       validate_native_call_dispatch_coverage(il).is_err() ||
-       validate_native_virtual_member_coverage(il).is_err() ||
-       validate_prelower_virtual_call_origins(il).is_err() ||
-       validate_virtual_receiver_reuses(il).is_err() ||
-       validate_virtual_entry_index_selections(il).is_err() ||
-       validate_virtual_vptr_receiver_pairs(il).is_err() ||
-       validate_native_statement_attribute_coverage(il).is_err() ||
-       validate_native_tree_count_coverage(il).is_err() ||
-       validate_native_supplemental_child_counts(il).is_err() ||
-       retained_eh::checked_retained_eh_actions(il).is_err() ||
-       retained_eh::validate_native_catch_handlers(il).is_err() ||
-       retained_eh::validate_native_eh_cleanup_states(il).is_err() ||
-       retained_eh::validate_native_eh_action_targets(il).is_err() ||
-       validate_native_expression_variant_coverage(il).is_err() ||
-       validate_native_supplemental_root_admission(il).is_err() ||
-       validate_constructor_init_provenance(il).is_err() ||
-       validate_ctor_constant_trees(il).is_err() ||
-       validate_dynamic_init_identities(il).is_err() ||
-       validate_initializer_exec_trees(il).is_err() ||
-       validate_supplemental_block_graph(il).is_err() ||
-       validate_file_init_identities(il).is_err() ||
-       validate_native_constructor_initializer_lists(il).is_err() ||
-       validate_native_lifetime_destruction_counts(il).is_err() ||
-       validate_native_lifetime_child_counts(il).is_err() ||
-       validate_native_lifetime_scope_owners(il).is_err() ||
-       validate_native_function_declaration_counts(il).is_err() {
+       failed!(validate_native_c_language_separation(il)) ||
+       failed!(validate_native_global_materialization_coverage(il)) ||
+       failed!(graph::Graph::validate_native_type_detail_coverage(il)) ||
+       failed!(graph::Graph::validate_native_type_edge_coverage(il)) ||
+       failed!(graph::Graph::validate_native_routine_signature_coverage(il)) ||
+       failed!(graph::Graph::validate_native_class_admission_coverage(il)) ||
+       failed!(graph::Graph::validate_native_record_shape_coverage(il)) ||
+       failed!(graph::Graph::validate_native_type_layout_coverage(il)) ||
+       failed!(graph::Graph::validate_native_scalar_metadata_coverage(il)) ||
+       failed!(validate_native_scope_dynamic_initializer_coverage(il)) ||
+       failed!(validate_native_call_target_coverage(il)) ||
+       failed!(validate_native_call_dispatch_coverage(il)) ||
+       failed!(validate_native_virtual_member_coverage(il)) ||
+       failed!(validate_prelower_virtual_call_origins(il)) ||
+       failed!(validate_virtual_receiver_reuses(il)) ||
+       failed!(validate_virtual_entry_index_selections(il)) ||
+       failed!(validate_virtual_vptr_receiver_pairs(il)) ||
+       failed!(validate_native_statement_attribute_coverage(il)) ||
+       failed!(validate_native_tree_count_coverage(il)) ||
+       failed!(validate_native_supplemental_child_counts(il)) ||
+       failed!(retained_eh::checked_retained_eh_actions(il)) ||
+       failed!(retained_eh::validate_native_catch_handlers(il)) ||
+       failed!(retained_eh::validate_native_eh_cleanup_states(il)) ||
+       failed!(retained_eh::validate_native_eh_action_targets(il)) ||
+       failed!(validate_native_expression_variant_coverage(il)) ||
+       failed!(validate_native_supplemental_root_admission(il)) ||
+       failed!(validate_constructor_init_provenance(il)) ||
+       failed!(validate_ctor_constant_trees(il)) ||
+       failed!(validate_dynamic_init_identities(il)) ||
+       failed!(validate_initializer_exec_trees(il)) ||
+       failed!(validate_supplemental_block_graph(il)) ||
+       failed!(validate_file_init_identities(il)) ||
+       failed!(validate_native_constructor_initializer_lists(il)) ||
+       failed!(validate_native_lifetime_destruction_counts(il)) ||
+       failed!(validate_native_lifetime_child_counts(il)) ||
+       failed!(validate_native_lifetime_scope_owners(il)) ||
+       failed!(validate_native_function_declaration_counts(il)) {
         return Err(Error::MalformedCallback);
     }
     if verify_graph {
-        graph::Graph::from_il(il).map(Some).map_err(|_| Error::MalformedCallback)
+        graph::Graph::from_il(il).map(Some).map_err(|err| { eprintln!("EDG graph rejected: {err:?}"); Error::MalformedCallback })
     } else {
         Ok(None)
     }
@@ -5481,6 +5482,7 @@ fn compile_impl<S: AsRef<str>>(args:&[S], need_graph:bool, structural:bool)->Res
     // Existing consumers have no detached block lowering contract. Never
     // make a supplemental block silently executable by dropping its effects.
     if !structural && !result.il.native_supplemental_block_nodes.is_empty() {
+        eprintln!("EDG snapshot rejected: detached supplemental blocks");
         return Err(Error::MalformedCallback);
     }
     Ok((result, graph))
