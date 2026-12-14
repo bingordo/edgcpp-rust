@@ -1768,6 +1768,7 @@ unsafe extern "C" fn collect(context: *mut c_void, kind: u32,
     // still emits a syntactically valid event.
     if matches!(kind, 80 | 81 | 82 | 85) {
         state.malformed = true;
+        eprintln!("EDG bridge rejected callback record {kind} (arity {length})");
         return;
     }
     // Reject unknown event IDs, arity mismatches and missing field arrays
@@ -1776,10 +1777,12 @@ unsafe extern "C" fn collect(context: *mut c_void, kind: u32,
     if expected_wire_field_count(kind) != Some(length) ||
         (length != 0 && name.is_null()) {
         state.malformed = true;
+        eprintln!("EDG bridge rejected callback record {kind} (arity {length})");
         return;
     }
     let Some(before) = callback_record_count(&state.il, kind) else {
         state.malformed = true;
+        eprintln!("EDG bridge rejected callback record {kind} (arity {length})");
         return;
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1789,6 +1792,7 @@ unsafe extern "C" fn collect(context: *mut c_void, kind: u32,
         state.panicked = true;
     } else if callback_record_count(&state.il, kind) == Some(before) {
         state.malformed = true;
+        eprintln!("EDG bridge rejected callback record {kind} (arity {length})");
     }
 }
 
