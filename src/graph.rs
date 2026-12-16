@@ -1589,6 +1589,9 @@ impl Graph {
                 || (attributes.is_override && !attributes.is_virtual)
                 || (attributes.is_final && !attributes.is_virtual)
                 || (attributes.overrides_base_member && !attributes.is_virtual)
+                || attributes.section.is_some() != attributes.has_explicit_section
+                || attributes.section.as_ref().is_some_and(
+                    |s| s.is_empty() || s.contains('\0'))
             {
                 return Err(GraphError::InvalidRoutineAttributes(attributes.routine));
             }
@@ -1977,7 +1980,8 @@ impl Graph {
         for case in &il.statement_switch_cases {
             let key=(case.function.clone(),case.statement_path.clone());
             if !smap.contains_key(&key) || !switch_case_keys.insert(key.clone()) ||
-                case.status>2 || (case.status==1)!=case.value.is_some() {
+                case.status>3 || matches!(case.status,1|3)!=case.value.is_some() ||
+                (case.status==3)!=case.high.is_some() {
                 return Err(GraphError::InvalidStatementLabel {
                     function:key.0,path:key.1,
                 });
@@ -6153,6 +6157,7 @@ mod tests {
             is_inline: false, is_constexpr: false,
             defined: true, explicit_constructor: false,
             has_this_parameter: true, compiler_generated: false,
+            is_weak: false, has_explicit_section: false, section: None,
         };
         il.routine_attributes.push(attributes.clone());
         let graph = Graph::from_il(&il).unwrap();

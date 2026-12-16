@@ -1033,7 +1033,8 @@ mod tests {
             is_override:false, is_final:false, overrides_base_member:false,
             is_inline:false, is_constexpr:false, defined:true,
             explicit_constructor:false, has_this_parameter:false,
-            compiler_generated,
+            compiler_generated, is_weak:false, has_explicit_section:false,
+            section:None,
         });
     }
 

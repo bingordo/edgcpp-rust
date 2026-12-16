@@ -277,7 +277,7 @@ static bool wire_record_field_tags_valid(
     return true;
   }
   case 22: {
-    const uint8_t masks[] = {4, 4, 4};
+    const uint8_t masks[] = {4, 4, 4, 3};
     if (fields.size() != sizeof(masks) / sizeof(masks[0])) return false;
     size_t index = 0;
     for (const auto &field : fields) {
@@ -587,7 +587,7 @@ static bool wire_record_field_tags_valid(
     return true;
   }
   case 53: {
-    const uint8_t masks[] = {2, 2, 4, 9};
+    const uint8_t masks[] = {2, 2, 4, 9, 9};
     if (fields.size() != sizeof(masks) / sizeof(masks[0])) return false;
     size_t index = 0;
     for (const auto &field : fields) {
