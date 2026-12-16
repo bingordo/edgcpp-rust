@@ -4127,7 +4127,7 @@ static void collect_scope_contents(a_scope_ptr scope,const std::string &prefix)
           r->type->kind == tk_routine &&
           r->type->variant.routine.extra_info != nullptr &&
           r->type->variant.routine.extra_info->has_this_param;
-      const uint32_t attributes =
+      uint32_t attributes =
           (r->is_virtual ? 1u : 0u) |
           (r->pure_virtual ? 2u : 0u) |
           (r->override ? 4u : 0u) |
@@ -4139,9 +4139,29 @@ static void collect_scope_contents(a_scope_ptr scope,const std::string &prefix)
           (r->is_explicit_constructor ? 256u : 0u) |
           (has_this ? 512u : 0u) |
           (r->compiler_generated ? 1024u : 0u);
+      // GNU weak/section function attributes mirror the per-global
+      // record 100 encoding bits (weak, explicit section) on the routine's
+      // own flag word: bits 2048 and 4096 here, plus the complete section
+      // name as record 22's fourth field. An absent section is distinct
+      // from an empty name; Rust rejects a bit/text mismatch.
+#if GNU_EXTENSIONS_ALLOWED
+      attributes |= (r->is_weak ? 2048u : 0u);
+#endif
+#if GNU_EXTENSIONS_ALLOWED || MICROSOFT_EXTENSIONS_ALLOWED
+      attributes |= (r->section != nullptr ? 4096u : 0u);
+#endif
+      std::string native_section_text;
+      edgcpp_field native_section = absent();
+#if GNU_EXTENSIONS_ALLOWED || MICROSOFT_EXTENSIONS_ALLOWED
+      if (r->section != nullptr) {
+        // txt() borrows string storage: keep it alive through emit_record.
+        native_section_text = r->section;
+        native_section = txt(native_section_text);
+      }
+#endif
       emit_record(22, {num(routine_symbol),
                        num(static_cast<unsigned>(r->special_kind)),
-                       num(attributes)});
+                       num(attributes), native_section});
       // Record 79: EDG-authored *logical* virtual member numbering and
       // class virtual-info location. IA64_ABI in EDG means an Itanium-style
       // class ABI, but an EDG virtual function number is NOT by itself a
