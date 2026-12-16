@@ -4162,15 +4162,18 @@ static void collect_scope_contents(a_scope_ptr scope,const std::string &prefix)
 #if GNU_EXTENSIONS_ALLOWED
       attributes |= (r->is_weak ? 2048u : 0u);
 #endif
-#if GNU_EXTENSIONS_ALLOWED || MICROSOFT_EXTENSIONS_ALLOWED
-      attributes |= (r->section != nullptr ? 4096u : 0u);
-#endif
       std::string native_section_text;
       edgcpp_field native_section = absent();
-#if GNU_EXTENSIONS_ALLOWED || MICROSOFT_EXTENSIONS_ALLOWED
-      if (r->section != nullptr) {
+#if GNU_EXTENSIONS_ALLOWED || REDEFINE_EXTNAME_PRAGMA_ENABLED
+      // A routine's section name does NOT live on a_routine itself (unlike
+      // a_variable::section): it is in the lazily allocated GNU supplement,
+      // a_gnu_routine_supplement::section, reached via gnu_extra_info.
+      // gnu_routine_supp_or_null is EDG's non-allocating accessor macro.
+      const auto *gnu_supp = gnu_routine_supp_or_null(r);
+      if (gnu_supp != nullptr && gnu_supp->section != nullptr) {
+        attributes |= 4096u;
         // txt() borrows string storage: keep it alive through emit_record.
-        native_section_text = r->section;
+        native_section_text = gnu_supp->section;
         native_section = txt(native_section_text);
       }
 #endif
