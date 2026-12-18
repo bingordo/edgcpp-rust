@@ -1979,6 +1979,8 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
             (f.data.is_null() || f.length > MAX_SLICE_BYTES))) { return; }
     if let Some(masks) = expected_wire_field_tag_masks(kind) {
         if fields.len() > masks.len() || fields.iter().zip(masks).any(|(field, mask)| {
+            (mask & (1u8 << field.tag)) == 0
+        }) {
             return;
         }
     }
