@@ -760,6 +760,14 @@ pub struct RoutineAttributes {
     pub has_this_parameter: bool,
     /// EDG-native compiler-generated function classification; never infer from spelling.
     pub compiler_generated: bool,
+    /// GNU `__attribute__((weak))` applied to this routine. Mirrors the
+    /// `is_weak` bit of the per-global record 100 encoding.
+    pub is_weak: bool,
+    /// Whether an explicit GNU section attribute names `section`. Present
+    /// exactly when `section` is `Some`, mirroring record 100 validation.
+    pub has_explicit_section: bool,
+    /// Complete native section name from the routine's section attribute.
+    pub section: Option<String>,
 }
 
 /// EDG source-owned *logical* virtual method metadata. The native number
@@ -3353,7 +3361,15 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
         22 => {
             let (Some(routine), Some(special_kind), Some(flags)) =
                 (n(0), n(1), n(2)) else { return; };
-            if flags & !2047 != 0 { return; }
+            let section = t(3);
+            // Bits 2048 (GNU weak) and 4096 (explicit section) mirror the
+            // record 100 per-global attribute encoding. The section text
+            // must be present exactly when its bit is set, as in record 100.
+            if routine == 0 || flags & !8191 != 0 ||
+                section.is_some() != (flags & 4096 != 0) ||
+                section.as_ref().is_some_and(|s| s.is_empty() || s.contains('\0')) {
+                return;
+            }
             output.routine_attributes.push(RoutineAttributes {
                 routine: SymbolId(routine), special_kind,
                 is_virtual: flags & 1 != 0, pure_virtual: flags & 2 != 0,
@@ -3364,6 +3380,9 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
                 explicit_constructor: flags & 256 != 0,
                 has_this_parameter: flags & 512 != 0,
                 compiler_generated: flags & 1024 != 0,
+                is_weak: flags & 2048 != 0,
+                has_explicit_section: flags & 4096 != 0,
+                section,
             });
         }
         21 => {
@@ -9248,7 +9267,8 @@ mod cxx5_virtual_entry_index_selection_tests {
             pure_virtual:false,is_override:false,is_final:false,
             overrides_base_member:false,is_inline:false,is_constexpr:false,
             defined:true,explicit_constructor:false,has_this_parameter:true,
-            compiler_generated:false,
+            compiler_generated:false,is_weak:false,has_explicit_section:false,
+            section:None,
         });
         il.native_virtual_members.push(NativeVirtualMemberInfo {
             routine:SymbolId(9),owner:TypeId(4),
@@ -9362,7 +9382,8 @@ mod cxx5_prelower_virtual_call_origin_tests {
             pure_virtual:false,is_override:false,is_final:false,
             overrides_base_member:false,is_inline:false,is_constexpr:false,
             defined:true,explicit_constructor:false,has_this_parameter:true,
-            compiler_generated:false,
+            compiler_generated:false,is_weak:false,has_explicit_section:false,
+            section:None,
         });
         il.native_virtual_members.push(NativeVirtualMemberInfo {
             routine:SymbolId(9),owner:TypeId(4),virtual_number:Some(0),
@@ -9489,7 +9510,8 @@ mod cxx5_virtual_member_info_wire_tests {
             pure_virtual:false,is_override:false,is_final:false,
             overrides_base_member:false,is_inline:false,is_constexpr:false,
             defined:true,explicit_constructor:false,has_this_parameter:true,
-            compiler_generated:false,
+            compiler_generated:false,is_weak:false,has_explicit_section:false,
+            section:None,
         });
         il.type_object_sizes.push(TypeObjectSize {
             owner:TypeId(20),bytes:24,alignment:8,
@@ -9579,6 +9601,76 @@ mod cxx5_virtual_member_info_wire_tests {
         il.native_virtual_members[0].sharing_base=Some(TypeId(20));
         assert!(validate_native_virtual_member_coverage(&il).is_err(),
             "cannot claim shared vptr information without its byte location");
+    }
+}
+
+#[cfg(test)]
+mod routine_weak_section_wire_tests {
+    use super::*;
+
+    fn send22(state: &mut Collector, routine: u64, flags: u64,
+              section: Option<&[u8]>) {
+        let unsigned = |value| WireField {
+            data: std::ptr::null(), length: 0, value, tag: wire_tags::UNSIGNED,
+        };
+        let section_field = match section {
+            Some(bytes) => WireField {
+                data: bytes.as_ptr(), length: bytes.len(), value: 0,
+                tag: wire_tags::TEXT,
+            },
+            None => WireField {
+                data: std::ptr::null(), length: 0, value: 0,
+                tag: wire_tags::ABSENT,
+            },
+        };
+        let fields = [unsigned(routine), unsigned(0), unsigned(flags),
+                      section_field];
+        unsafe {
+            collect((state as *mut Collector).cast(), 22,
+                    fields.as_ptr(), fields.len(), 0);
+        }
+    }
+
+    #[test]
+    fn weak_and_section_bits_decode_with_section_text() {
+        let mut state = Collector::default();
+        send22(&mut state, 7, 128 | 2048 | 4096, Some(b".text.probe"));
+        assert!(!state.malformed);
+        let attr = &state.il.routine_attributes[0];
+        assert!(attr.defined && attr.is_weak && attr.has_explicit_section);
+        assert_eq!(attr.section.as_deref(), Some(".text.probe"));
+        assert!(!attr.is_virtual && !attr.compiler_generated);
+    }
+
+    #[test]
+    fn plain_routine_has_no_weak_or_section() {
+        let mut state = Collector::default();
+        send22(&mut state, 7, 128, None);
+        assert!(!state.malformed);
+        let attr = &state.il.routine_attributes[0];
+        assert!(!attr.is_weak && !attr.has_explicit_section);
+        assert_eq!(attr.section, None);
+    }
+
+    #[test]
+    fn section_bit_and_text_must_agree() {
+        // Section bit set but absent text: malformed, never guessed.
+        let mut state = Collector::default();
+        send22(&mut state, 7, 4096, None);
+        assert!(state.malformed);
+        assert!(state.il.routine_attributes.is_empty());
+        // Section text present but bit clear: malformed.
+        let mut state = Collector::default();
+        send22(&mut state, 7, 0, Some(b".text.probe"));
+        assert!(state.malformed);
+        // Unknown flag bit above 8191: malformed.
+        let mut state = Collector::default();
+        send22(&mut state, 7, 8192, None);
+        assert!(state.malformed);
+        // Empty section name: malformed.
+        let mut state = Collector::default();
+        send22(&mut state, 7, 4096, Some(b""));
+        assert!(state.malformed);
     }
 }
 
