@@ -984,6 +984,13 @@ pub struct Statement {
     pub kind: u32,
 }
 
+/// Native-selected arm of a compile-time branch when generating runtime code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeBranch {
+    Then,
+    Else,
+}
+
 /// Properties of a structured statement retained after EDG lowering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatementAttributes {
@@ -996,6 +1003,10 @@ pub struct StatementAttributes {
     pub unlikely: bool,
     pub lowering_generated: bool,
     pub lowering_boilerplate: bool,
+    /// Present for retained constexpr-if and consteval-if statements only.
+    /// Both structural arms remain in the snapshot; this identifies the
+    /// executable arm even when its statement list is empty.
+    pub runtime_branch: Option<RuntimeBranch>,
 }
 
 /// Expressions stored outside a statement's primary `expr` field.
@@ -3123,7 +3134,13 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
         26 => {
             let (Some(function), Some(statement_path), Some(flags)) =
                 (t(0), t(1), n(2)) else { return; };
-            if flags & !127 != 0 { return; }
+            if flags & !511 != 0 { return; }
+            let runtime_branch = match flags & 384 {
+                0 => None,
+                128 => Some(RuntimeBranch::Then),
+                256 => Some(RuntimeBranch::Else),
+                _ => return,
+            };
             output.statement_attributes.push(StatementAttributes {
                 function, statement_path,
                 compiler_generated: flags & 1 != 0,
@@ -3133,6 +3150,7 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
                 unlikely: flags & 16 != 0,
                 lowering_generated: flags & 32 != 0,
                 lowering_boilerplate: flags & 64 != 0,
+                runtime_branch,
             });
         }
         25 => {
@@ -4008,7 +4026,19 @@ fn validate_native_statement_attribute_coverage(il:&Il, statements:&std::collect
     let mut attributes = HashSet::with_capacity(il.statement_attributes.len());
     for attr in &il.statement_attributes {
         let key = (attr.function.as_str(), attr.statement_path.as_str());
-        if !statements.contains_key(&key) || !attributes.insert(key) {
+        let Some(&kind) = statements.get(&key) else {
+            return Err(Error::MalformedCallback);
+        };
+        if !attributes.insert(key) {
+            return Err(Error::MalformedCallback);
+        }
+        let valid_branch = match kind {
+            17 => attr.runtime_branch.is_some(),
+            20 => attr.runtime_branch == Some(RuntimeBranch::Else),
+            21 => attr.runtime_branch == Some(RuntimeBranch::Then),
+            _ => attr.runtime_branch.is_none(),
+        };
+        if !valid_branch {
             return Err(Error::MalformedCallback);
         }
     }
@@ -5646,6 +5676,7 @@ mod tests {
             compiler_generated:false,initialization_guard:false,
             fallthrough:false,likely:false,unlikely:false,
             lowering_generated:false,lowering_boilerplate:false,
+            runtime_branch:None,
         };
         il.statements.extend([statement("0"),statement("1")]);
         for path in ["0","1"] {
@@ -5668,6 +5699,41 @@ mod tests {
         il.statement_attributes[1].statement_path="2".into();
         assert!(matches!(validate_complete_native_snapshot(&il, true),
             Err(Error::MalformedCallback)), "orphan metadata must fail");
+    }
+
+    #[test]
+    fn native_runtime_branch_selection_is_required_and_kind_checked() {
+        let mut il=Il::default();
+        let key=("f","0");
+        let mut statements=std::collections::HashMap::new();
+        il.statements.push(Statement {
+            function:"f".into(),path:"0".into(),parent:None,kind:0,
+        });
+        il.statement_attributes.push(StatementAttributes {
+            function:"f".into(),statement_path:"0".into(),
+            compiler_generated:false,initialization_guard:false,
+            fallthrough:false,likely:false,unlikely:false,
+            lowering_generated:false,lowering_boilerplate:false,
+            runtime_branch:None,
+        });
+        for (kind, branch, valid) in [
+            (3,None,true),
+            (3,Some(RuntimeBranch::Then),false),
+            (17,None,false),
+            (17,Some(RuntimeBranch::Then),true),
+            (17,Some(RuntimeBranch::Else),true),
+            (20,None,false),
+            (20,Some(RuntimeBranch::Else),true),
+            (20,Some(RuntimeBranch::Then),false),
+            (21,None,false),
+            (21,Some(RuntimeBranch::Then),true),
+            (21,Some(RuntimeBranch::Else),false),
+        ] {
+            statements.insert(key,kind);
+            il.statement_attributes[0].runtime_branch=branch;
+            assert_eq!(validate_native_statement_attribute_coverage(&il,&statements).is_ok(),
+                       valid,"kind={kind}, branch={branch:?}");
+        }
     }
 
     #[test]
@@ -7502,6 +7568,35 @@ mod tests {
                     malformed.as_ptr(), malformed.len(), 0);
         }
         assert!(state.malformed);
+    }
+
+    #[test]
+    fn decodes_native_selected_branch_flags_without_guessing() {
+        let text = |bytes: &[u8]| WireField {
+            data: bytes.as_ptr(), length: bytes.len(), value: 0, tag: 1,
+        };
+        let number = |value| WireField {
+            data: std::ptr::null(), length: 0, value, tag: 2,
+        };
+        for (flags, expected) in [
+            (0,None), (128,Some(RuntimeBranch::Then)),
+            (256,Some(RuntimeBranch::Else)),
+            (128 | 32,Some(RuntimeBranch::Then)),
+        ] {
+            let mut state=Collector::default();
+            let attrs=[text(b"f"),text(b"0"),number(flags)];
+            unsafe { collect((&mut state as *mut Collector).cast(),26,
+                             attrs.as_ptr(), attrs.len(),0); }
+            assert!(!state.malformed);
+            assert_eq!(state.il.statement_attributes[0].runtime_branch,expected);
+        }
+        for flags in [128 | 256,512] {
+            let mut state=Collector::default();
+            let attrs=[text(b"f"),text(b"0"),number(flags)];
+            unsafe { collect((&mut state as *mut Collector).cast(),26,
+                             attrs.as_ptr(),attrs.len(),0); }
+            assert!(state.malformed);
+        }
     }
 
     #[test]
