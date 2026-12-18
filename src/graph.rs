@@ -6056,6 +6056,7 @@ mod tests {
             compiler_generated: false, initialization_guard: false,
             fallthrough: false, likely: true, unlikely: false,
             lowering_generated: false, lowering_boilerplate: false,
+            runtime_branch: None,
         });
         for (path, parent) in [("0.1", Some("0")), ("0", None), ("0.0", Some("0"))] {
             il.control_expressions.push(ControlExpression {
