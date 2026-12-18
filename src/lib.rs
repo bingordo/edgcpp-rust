@@ -1438,6 +1438,9 @@ pub struct LocalVariable {
     pub static_storage: bool,
     pub structured_binding: bool,
     pub handler_parameter: bool,
+    /// GNU `cleanup` attribute handler routine for this automatic
+    /// variable, when EDG retained one; absent in pre-cleanup snapshots.
+    pub cleanup: Option<SymbolId>,
 }
 
 /// Static or thread-storage variable retained in a file-scope memory
@@ -1775,7 +1778,8 @@ unsafe extern "C" fn collect(context: *mut c_void, kind: u32,
     // Reject unknown event IDs, arity mismatches and missing field arrays
     // before constructing a slice from the C++ callback pointer. In
     // particular, a bogus length must never reach from_raw_parts.
-    if expected_wire_field_count(kind) != Some(length) ||
+    if (expected_wire_field_count(kind) != Some(length) &&
+        !(kind == 31 && length == 6)) ||
         (length != 0 && name.is_null()) {
         state.malformed = true;
         return;
@@ -1964,7 +1968,8 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
     // This preflight must precede from_raw_parts even for direct callers
     // of collect_event: never construct a slice with an untrusted arity.
     let Some(expected) = expected_wire_field_count(kind) else {return;};
-    if length != expected || (length != 0 && data.is_null()) {return;}
+    if (length != expected && !(kind == 31 && length == 6)) ||
+        (length != 0 && data.is_null()) {return;}
     let fields = if length == 0 { &[][..] } else {
         std::slice::from_raw_parts(data, length)
     };
@@ -1973,9 +1978,7 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
         (f.tag == wire_tags::TEXT &&
             (f.data.is_null() || f.length > MAX_SLICE_BYTES))) { return; }
     if let Some(masks) = expected_wire_field_tag_masks(kind) {
-        if fields.len() != masks.len() || fields.iter().zip(masks).any(|(field, mask)| {
-            (mask & (1u8 << field.tag)) == 0
-        }) {
+        if fields.len() > masks.len() || fields.iter().zip(masks).any(|(field, mask)| {
             return;
         }
     }
@@ -3055,6 +3058,9 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
                  Some(storage_class), Some(flags)) =
                 (n(0), n(1), n(2), n(3), n(4), n(5)) else { return; };
             if routine == 0 || symbol == 0 || ty == 0 || flags & !15 != 0 { return; }
+            let cleanup = if fields.len() > 6 {
+                n(6).filter(|&s| s != 0).map(SymbolId)
+            } else { None };
             output.local_variables.push(LocalVariable {
                 routine: SymbolId(routine), scope, symbol: SymbolId(symbol),
                 ty: TypeId(ty), storage_class,
@@ -3062,6 +3068,7 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
                 static_storage: flags & 2 != 0,
                 structured_binding: flags & 4 != 0,
                 handler_parameter: flags & 8 != 0,
+                cleanup,
             });
         }
         30 => {
@@ -6047,7 +6054,7 @@ mod tests {
         let local=|scope,symbol|LocalVariable{
             routine,scope,symbol:SymbolId(symbol),ty:TypeId(9),
             storage_class:0,compiler_generated:false,static_storage:false,
-            structured_binding:false,handler_parameter:false,
+            structured_binding:false,handler_parameter:false,cleanup:None,
         };
         il.local_variables.extend([local(0,13),local(0,14),local(1,15)]);
         il.native_scope_local_counts.extend([
@@ -7426,6 +7433,8 @@ mod tests {
         let root = [number(1), number(0), absent, number(17), string(b"0")];
         let nested = [number(1), number(1), number(0), number(2), absent];
         let local = [number(1), number(1), number(6), number(3), number(0), number(6)];
+        let local_cleanup = [number(1), number(1), number(8), number(3), number(0), number(0), number(7)];
+        let local_no_cleanup = [number(1), number(1), number(9), number(3), number(0), number(0), absent];
         unsafe {
             for values in [parameter, implicit] {
                 collect((&mut state as *mut Collector).cast(), 29,
@@ -7435,8 +7444,10 @@ mod tests {
                 collect((&mut state as *mut Collector).cast(), 30,
                         values.as_ptr(), values.len(), 0);
             }
-            collect((&mut state as *mut Collector).cast(), 31,
-                    local.as_ptr(), local.len(), 0);
+            for values in [local, local_cleanup, local_no_cleanup] {
+                collect((&mut state as *mut Collector).cast(), 31,
+                        values.as_ptr(), values.len(), 0);
+            }
         }
         assert!(!state.malformed);
         assert_eq!(state.il.function_parameters.len(), 2);
@@ -7447,6 +7458,10 @@ mod tests {
         assert_eq!(state.il.local_scopes[1].parent, Some(0));
         assert!(state.il.local_variables[0].static_storage);
         assert!(state.il.local_variables[0].structured_binding);
+        assert_eq!(state.il.local_variables[0].cleanup, None,
+            "legacy six-field record 31 has no cleanup handler");
+        assert_eq!(state.il.local_variables[1].cleanup, Some(SymbolId(7)));
+        assert_eq!(state.il.local_variables[2].cleanup, None);
         let malformed = [number(1), number(0), number(2), number(3), number(1)];
         unsafe {
             collect((&mut state as *mut Collector).cast(), 29,
