@@ -3536,6 +3536,22 @@ static void emit_statements(a_statement_ptr head, const std::string &function,
     flags |= (stmt->lowering_generated ? 32u : 0u) |
              (stmt->is_lowering_boilerplate ? 64u : 0u);
 #endif
+    // Runtime projection follows the native selected arm, not the presence
+    // of child statements. Keep both structural lists for IL inspection.
+    // The reference C backend uses constexpr_if->value and picks the
+    // non-constant-evaluation arm for the two consteval statement kinds.
+    if (stmt->kind == stmk_constexpr_if) {
+      const auto *info = stmt->variant.constexpr_if;
+      if (info == nullptr) {
+        report_incomplete_snapshot();
+        return;
+      }
+      flags |= info->value ? 128u : 256u;
+    } else if (stmt->kind == stmk_if_consteval) {
+      flags |= 256u;
+    } else if (stmt->kind == stmk_if_not_consteval) {
+      flags |= 128u;
+    }
     emit_record(26, {txt(function), txt(path), num(flags)});
     // Preserve where declarations occur, not only which scope owns them.
     // An stmk_decl can declare multiple entities, some of which are types
