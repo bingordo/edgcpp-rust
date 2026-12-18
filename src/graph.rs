@@ -5417,6 +5417,7 @@ mod tests {
                 storage_class: 0, compiler_generated: false,
                 static_storage: false, structured_binding: false,
                 handler_parameter: false,
+                cleanup: None,
             });
         }
         let graph = Graph::from_il(&il).unwrap();
@@ -5471,6 +5472,7 @@ mod tests {
                 storage_class: 0, compiler_generated: false,
                 static_storage: false, structured_binding: false,
                 handler_parameter: false,
+                cleanup: None,
             });
         }
         let graph = Graph::from_il(&il).expect("many valid native declarations");
@@ -5665,6 +5667,7 @@ mod tests {
             ty: TypeId(1), storage_class: 0, compiler_generated: false,
             static_storage: false, structured_binding: false,
             handler_parameter: false,
+            cleanup: None,
         });
         il.symbol_types.extend([
             SymbolType { symbol: SymbolId(2), ty: TypeId(1) },

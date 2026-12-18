@@ -3336,9 +3336,17 @@ static bool emit_local_scope(a_scope_ptr scope, uint32_t routine,
           ((var->storage_class == sc_static || var->is_thread_local) ? 2u : 0u) |
           (var->is_struct_binding ? 4u : 0u) |
           (var->is_handler_param ? 8u : 0u);
+      uint32_t cleanup = 0;
+#if GNU_EXTENSIONS_ALLOWED
+      if (var->cleanup_routine != nullptr) {
+        auto r = var->cleanup_routine;
+        const char *raw = source_name(r->source_corresp);
+        cleanup = emit_symbol(r, 1, raw ? declaration_name(r->source_corresp, true, true) : "<EDG-cleanup-routine>");
+      }
+#endif
       emit_record(31, {num(routine), num(id), num(symbol), num(ty),
                        num(static_cast<unsigned>(var->storage_class)),
-                       num(flags)});
+                       num(flags), cleanup ? num(cleanup) : absent()});
       if (group == 1 &&
           (var->storage_class == sc_static || var->is_thread_local) &&
           raw_name != nullptr && var->source_corresp.is_local_to_function &&
