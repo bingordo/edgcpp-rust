@@ -4135,7 +4135,7 @@ static void collect_scope_contents(a_scope_ptr scope,const std::string &prefix)
           r->type->kind == tk_routine &&
           r->type->variant.routine.extra_info != nullptr &&
           r->type->variant.routine.extra_info->has_this_param;
-      const uint32_t attributes =
+      uint32_t attributes =
           (r->is_virtual ? 1u : 0u) |
           (r->pure_virtual ? 2u : 0u) |
           (r->override ? 4u : 0u) |
@@ -4147,9 +4147,32 @@ static void collect_scope_contents(a_scope_ptr scope,const std::string &prefix)
           (r->is_explicit_constructor ? 256u : 0u) |
           (has_this ? 512u : 0u) |
           (r->compiler_generated ? 1024u : 0u);
+      // GNU weak/section function attributes mirror the per-global
+      // record 100 encoding bits (weak, explicit section) on the routine's
+      // own flag word: bits 2048 and 4096 here, plus the complete section
+      // name as record 22's fourth field. An absent section is distinct
+      // from an empty name; Rust rejects a bit/text mismatch.
+#if GNU_EXTENSIONS_ALLOWED
+      attributes |= (r->is_weak ? 2048u : 0u);
+#endif
+      std::string native_section_text;
+      edgcpp_field native_section = absent();
+#if GNU_EXTENSIONS_ALLOWED || REDEFINE_EXTNAME_PRAGMA_ENABLED
+      // A routine's section name does NOT live on a_routine itself (unlike
+      // a_variable::section): it is in the lazily allocated GNU supplement,
+      // a_gnu_routine_supplement::section, reached via gnu_extra_info.
+      // gnu_routine_supp_or_null is EDG's non-allocating accessor macro.
+      const auto *gnu_supp = gnu_routine_supp_or_null(r);
+      if (gnu_supp != nullptr && gnu_supp->section != nullptr) {
+        attributes |= 4096u;
+        // txt() borrows string storage: keep it alive through emit_record.
+        native_section_text = gnu_supp->section;
+        native_section = txt(native_section_text);
+      }
+#endif
       emit_record(22, {num(routine_symbol),
                        num(static_cast<unsigned>(r->special_kind)),
-                       num(attributes)});
+                       num(attributes), native_section});
       // Record 79: EDG-authored *logical* virtual member numbering and
       // class virtual-info location. IA64_ABI in EDG means an Itanium-style
       // class ABI, but an EDG virtual function number is NOT by itself a
