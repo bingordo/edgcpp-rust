@@ -178,6 +178,38 @@ fn action_targets_join_native_owners_not_lexical_paths() {
 }
 
 #[test]
+fn throw_operands_join_thrown_subtree_and_reject_orphans() {
+    use edgcpp::{Symbol, SymbolId, TypeDef, TypeId,
+        retained_eh::{NativeEhThrow, validate_native_eh_throw_operands}};
+    let Some(kind)=raw(10,1) else {return};
+    let mut il=Il::default();
+    il.types.push(TypeDef { id: TypeId(1), kind: 0, related_role: None, related: None });
+    il.symbols.push(Symbol { id: SymbolId(1), kind: 2, name: "typeinfo".into() });
+    il.symbols.push(Symbol { id: SymbolId(2), kind: 1, name: "dtor".into() });
+    il.expressions.push(expr("0", None, kind));
+    il.expressions.push(expr("0.0", Some("0"), 0));
+    let throw=NativeEhThrow { function:"f".into(), statement_path:"s".into(), role:0,
+        path:"0".into(), thrown:Some("0.0".into()), thrown_type:Some(TypeId(1)),
+        typeinfo:Some(SymbolId(1)), destructor:Some(SymbolId(2)) };
+    assert!(validate_native_eh_throw_operands(&il).is_err());
+    il.native_eh_throws.push(throw.clone());
+    let coverage=validate_native_eh_throw_operands(&il).unwrap();
+    assert_eq!((coverage.throws,coverage.with_operand,coverage.with_typeinfo,
+                coverage.with_destructor,coverage.without_operand),(1,1,1,1,0));
+    il.native_eh_throws.push(throw.clone());
+    assert!(validate_native_eh_throw_operands(&il).is_err());
+    il.native_eh_throws.pop();
+    il.native_eh_throws[0].thrown=Some("0".into());
+    assert!(validate_native_eh_throw_operands(&il).is_err());
+    il.native_eh_throws[0].thrown=None;
+    il.native_eh_throws[0].destructor=Some(SymbolId(1));
+    assert!(validate_native_eh_throw_operands(&il).is_err());
+    il.native_eh_throws[0]=NativeEhThrow { thrown:None, thrown_type:None,
+        typeinfo:None, destructor:None, ..throw };
+    assert_eq!(validate_native_eh_throw_operands(&il).unwrap().without_operand,1);
+}
+
+#[test]
 fn ordered_catch_dispatch_binds_native_protected_and_handler_bodies() {
     use edgcpp::{RoutineIdentity,Symbol,SymbolId,SymbolType,TypeDef,TypeId,
         NativeTryHandlerCount,NativeStatementSiblingCount,Statement,

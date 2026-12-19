@@ -352,6 +352,96 @@ pub fn validate_native_eh_action_targets(il: &Il) -> Result<EhTargetCoverage, Er
     Ok(coverage)
 }
 
+/// Operands of one original EDG throw expression (wire 123), keyed like
+/// record 118. `thrown` is the snapshot path of the thrown operand subtree
+/// root in the same (function, statement, role) tree; absent for a rethrow
+/// or a throw needing no initialization expression. `typeinfo` is EDG's
+/// typeinfo variable identity when lowering created one, not a proven
+/// Itanium RTTI symbol; `destructor` is the runtime destructor routine
+/// for class throws, absent when EDG recorded none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeEhThrow {
+    pub function: String,
+    pub statement_path: String,
+    pub role: u32,
+    pub path: String,
+    pub thrown: Option<String>,
+    pub thrown_type: Option<crate::TypeId>,
+    pub typeinfo: Option<crate::SymbolId>,
+    pub destructor: Option<crate::SymbolId>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct EhThrowCoverage {
+    pub throws: usize,
+    /// Throws carrying a thrown operand subtree reference.
+    pub with_operand: usize,
+    /// Throws whose thrown type has an exported EDG typeinfo variable.
+    pub with_typeinfo: usize,
+    /// Throws carrying an EDG-recorded destructor routine.
+    pub with_destructor: usize,
+    /// Operand-less throws (rethrows / no initialization expression).
+    pub without_operand: usize,
+}
+
+fn is_throw(raw: u32) -> bool {
+    unsafe { edgcpp_codegen_kind(10, raw) == 1 }
+}
+
+/// Require exactly one operand record per original throw node and resolve
+/// every operand reference inside its own tree. A typeinfo or destructor
+/// without a supplement owner is rejected, never inferred.
+/// Work is linear in snapshot size.
+pub fn validate_native_eh_throw_operands(il: &Il) -> Result<EhThrowCoverage, Error> {
+    use std::collections::HashSet;
+    type NodeKey<'a> = (&'a str, &'a str, u32, &'a str, Option<&'a str>);
+    let mut nodes: HashSet<NodeKey<'_>> = HashSet::new();
+    let mut expected: HashSet<(&str, &str, u32, &str)> = HashSet::new();
+    for e in &il.expressions {
+        nodes.insert((e.function.as_str(), e.statement_path.as_str(), 0,
+                      e.path.as_str(), e.parent.as_deref()));
+        if is_throw(e.kind) {
+            expected.insert((e.function.as_str(), e.statement_path.as_str(), 0, e.path.as_str()));
+        }
+    }
+    for e in &il.control_expressions {
+        nodes.insert((e.function.as_str(), e.statement_path.as_str(), e.role,
+                      e.path.as_str(), e.parent.as_deref()));
+        if is_throw(e.kind) {
+            expected.insert((e.function.as_str(), e.statement_path.as_str(), e.role, e.path.as_str()));
+        }
+    }
+    let symbols: HashMap<_, _> = il.symbols.iter().map(|s| (s.id, s.kind)).collect();
+    let types: HashSet<_> = il.types.iter().map(|t| t.id).collect();
+    let mut coverage = EhThrowCoverage::default();
+    for t in &il.native_eh_throws {
+        let key = (t.function.as_str(), t.statement_path.as_str(), t.role, t.path.as_str());
+        if t.role > 4 || !expected.remove(&key) ||
+           (t.thrown_type.is_none() && (t.typeinfo.is_some() || t.destructor.is_some())) ||
+           t.thrown_type.is_some_and(|id| !types.contains(&id)) ||
+           t.typeinfo.is_some_and(|id| symbols.get(&id) != Some(&2)) ||
+           t.destructor.is_some_and(|id| symbols.get(&id) != Some(&1)) {
+            return Err(Error::MalformedCallback);
+        }
+        match &t.thrown {
+            Some(p) => {
+                if *p != format!("{}.0", t.path) ||
+                   !nodes.contains(&(t.function.as_str(), t.statement_path.as_str(),
+                                    t.role, p.as_str(), Some(t.path.as_str()))) {
+                    return Err(Error::MalformedCallback);
+                }
+                coverage.with_operand += 1;
+            }
+            None => coverage.without_operand += 1,
+        }
+        coverage.throws += 1;
+        coverage.with_typeinfo += usize::from(t.typeinfo.is_some());
+        coverage.with_destructor += usize::from(t.destructor.is_some());
+    }
+    if !expected.is_empty() { return Err(Error::MalformedCallback); }
+    Ok(coverage)
+}
+
 /** Source-owned match identity, not an ABI selector or a guessed RTTI name. */
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatchMatch {
