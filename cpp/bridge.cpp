@@ -2561,15 +2561,37 @@ static void emit_retained_eh_construct(
       emit_record(RECORD_NATIVE_EH_CLEANUP_STATE,
           {txt(function),txt(statement),num(role),txt(path),
            num(current_dynamic_init_routine),num(1),
-           num(static_cast<uint64_t>(eh.variant.cleanup_region_number))});
+           num(static_cast<uint64_t>(eh.variant.cleanup_region_number)),
+           absent(),absent()});
 #else
       auto d=eh.kind==leck_initialization_completed ?
           eh.variant.dynamic_init : eh.variant.cleanup_ptr;
       const uint32_t id=native_dynamic_init_id(d);
       if (d!=nullptr && id==0) {report_incomplete_snapshot();return;}
+      // Local-static guard entry: EDG sets
+      // is_guard_var_for_local_static_var_init and variable to the
+      // guard variable (lower_init.c add_local_static_guard_var_cleanup).
+      // Export that variable and its stored spelling (the same string
+      // emit_symbol exports on record 61); absent for ordinary entries.
+      edgcpp_field guard_symbol=absent();
+      edgcpp_field guard_link=absent();
+      std::string guard_link_text;
+      if (d!=nullptr && d->is_guard_var_for_local_static_var_init) {
+        if (d->variable==nullptr) {report_incomplete_snapshot();return;}
+        const uint32_t guard_id=emit_symbol(d->variable,2,
+            declaration_name(d->variable->source_corresp,false));
+        if (guard_id==0) {report_incomplete_snapshot();return;}
+        guard_symbol=num(guard_id);
+        if (d->variable->source_corresp.name!=nullptr &&
+            d->variable->source_corresp.name[0]!='\0') {
+          guard_link_text=d->variable->source_corresp.name;
+          guard_link=txt(guard_link_text);
+        }
+      }
       emit_record(RECORD_NATIVE_EH_CLEANUP_STATE,
           {txt(function),txt(statement),num(role),txt(path),
-           num(current_dynamic_init_routine),num(0),id ? num(id) : absent()});
+           num(current_dynamic_init_routine),num(0),id ? num(id) : absent(),
+           guard_symbol,guard_link});
 #endif
     }
   }
@@ -4247,6 +4269,21 @@ static void collect_scope_contents(a_scope_ptr scope,const std::string &prefix)
           r->type->kind == tk_routine &&
           r->type->variant.routine.extra_info != nullptr &&
           r->type->variant.routine.extra_info->has_this_param;
+      // Effective noexcept (bit 8192): EDG's exception specification
+      // on the routine type supplement (il_def.h) forms a noexcept
+      // spec that is determined and cannot be false. throw_any covers
+      // noexcept(false), error, and template-dependent arguments
+      // (declarator.c scan_noexcept_arg); arg_cached/copy_from_prototype
+      // mean the argument has not been determined yet.
+      const bool is_noexcept = !C_mode() && r->type != nullptr &&
+          r->type->kind == tk_routine &&
+          r->type->variant.routine.extra_info != nullptr &&
+          r->type->variant.routine.extra_info->exception_specification != nullptr &&
+          r->type->variant.routine.extra_info->exception_specification->is_noexcept &&
+          !r->type->variant.routine.extra_info->exception_specification->throw_any &&
+          !r->type->variant.routine.extra_info->exception_specification->indeterminate &&
+          !r->type->variant.routine.extra_info->exception_specification->arg_cached &&
+          !r->type->variant.routine.extra_info->exception_specification->copy_from_prototype;
       uint32_t attributes =
           (r->is_virtual ? 1u : 0u) |
           (r->pure_virtual ? 2u : 0u) |
@@ -4259,6 +4296,7 @@ static void collect_scope_contents(a_scope_ptr scope,const std::string &prefix)
           (r->is_explicit_constructor ? 256u : 0u) |
           (has_this ? 512u : 0u) |
           (r->compiler_generated ? 1024u : 0u);
+      attributes |= (is_noexcept ? 8192u : 0u);
       // GNU weak/section function attributes mirror the per-global
       // record 100 encoding bits (weak, explicit section) on the routine's
       // own flag word: bits 2048 and 4096 here, plus the complete section

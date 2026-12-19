@@ -183,7 +183,7 @@
     "113": 15,
     "114": 19,
     "115": 8,
-    "116": 7,
+"116": 9,
     "117": 6,
     "118": 6,
     "119": 11,
@@ -948,7 +948,9 @@
       "TEXT",
       "UNSIGNED",
       "UNSIGNED",
-      "ABSENT|UNSIGNED"
+      "ABSENT|UNSIGNED",
+      "ABSENT|UNSIGNED",
+      "ABSENT|TEXT"
     ],
     "117": [
       "TEXT",

@@ -6191,7 +6191,8 @@ mod tests {
             is_inline: false, is_constexpr: false,
             defined: true, explicit_constructor: false,
             has_this_parameter: true, compiler_generated: false,
-            is_weak: false, has_explicit_section: false, section: None,
+            is_weak: false, is_noexcept: false,
+            has_explicit_section: false, section: None,
         };
         il.routine_attributes.push(attributes.clone());
         let graph = Graph::from_il(&il).unwrap();
