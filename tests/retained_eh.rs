@@ -129,6 +129,7 @@ fn cleanup_payload_is_required_and_routine_scoped() {
     let state = NativeEhCleanupState {
         function: "f".into(), statement_path: "s".into(), role: 0, path: "0".into(),
         routine: SymbolId(1), reference: CleanupReference::DynamicInit(None),
+        guard_variable: None, guard_link_name: None,
     };
     il.native_eh_cleanup_states.push(state.clone());
     validate_native_eh_cleanup_states(&il).unwrap();
@@ -138,8 +139,19 @@ fn cleanup_payload_is_required_and_routine_scoped() {
     il.native_eh_cleanup_states[0].routine = SymbolId(2);
     assert!(validate_native_eh_cleanup_states(&il).is_err());
     il.native_eh_cleanup_states[0] = state.clone();
-    il.native_eh_cleanup_states.push(state);
+    il.native_eh_cleanup_states.push(state.clone());
+    // Guard variable: unknown symbol, then valid symbol/link-name join.
+    il.native_eh_cleanup_states.pop();
+    il.native_eh_cleanup_states[0] = state.clone();
+    il.native_eh_cleanup_states[0].reference = CleanupReference::DynamicInit(Some(42));
+    il.native_eh_cleanup_states[0].guard_variable = Some(SymbolId(77));
     assert!(validate_native_eh_cleanup_states(&il).is_err());
+    il.symbols.push(edgcpp::Symbol { id: SymbolId(77), kind: 2, name: "guard".into() });
+    il.native_eh_cleanup_states[0].guard_link_name = Some("_ZGVZ1fvE1x".into());
+    assert!(validate_native_eh_cleanup_states(&il).is_err());
+    il.symbol_link_names.push(edgcpp::SymbolLinkName {
+        symbol: SymbolId(77), link_name: "_ZGVZ1fvE1x".into(), edg_mangled: true });
+    validate_native_eh_cleanup_states(&il).unwrap();
 }
 
 #[test]
