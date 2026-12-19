@@ -1230,6 +1230,17 @@ static expression_children children_of(an_expr_node_ptr node)
       node->variant.lowered_eh.kind == leck_internal_try)
     return {node->variant.lowered_eh.variant.try_and_catch_expr, true};
 #endif
+  // EDG il_walk.c traverses a throw supplement's lowered expr (or, before
+  // lowering, its dynamic initialization) as the thrown operand subtree.
+  // The leck_thrown_object_address destination nodes live inside it, so
+  // omitting this edge would drop the whole operand from the snapshot.
+  if (node->kind == enk_throw && node->variant.throw_info != nullptr) {
+    const auto tsp = node->variant.throw_info;
+#if DO_IL_LOWERING && !DO_FULL_PORTABLE_EH_LOWERING
+    if (tsp->expr != nullptr) return {tsp->expr, false};
+#endif
+    return dynamic_init_expression_children(tsp->dynamic_init);
+  }
 
   if ((node->kind == enk_sizeof || node->kind == enk_alignof ||
        node->kind == enk_datasizeof) && !node->variant.sizeof_info.is_type)
@@ -2535,6 +2546,56 @@ static void emit_retained_eh_construct(
 #endif
 }
 
+// Export the operands of one original enk_throw occurrence (record 123),
+// keyed like record 118. A null supplement is a rethrow: every operand is
+// absent, never inferred. The typeinfo symbol is EDG's own typeinfo
+// variable for the (typeref-skipped) thrown type when lowering created
+// one; this backend walk never creates IL, so it stays absent otherwise.
+static void emit_native_eh_throw(
+    an_expr_node_ptr node, const std::string &function,
+    const std::string &statement, uint32_t role, const std::string &path)
+{
+  if (node == nullptr || node->kind != enk_throw) return;
+  const auto tsp = node->variant.throw_info;
+  bool has_thrown = false;
+#if DO_IL_LOWERING && !DO_FULL_PORTABLE_EH_LOWERING
+  has_thrown = tsp != nullptr && tsp->expr != nullptr;
+#endif
+  if (!has_thrown && tsp != nullptr)
+    has_thrown = dynamic_init_expression_children(tsp->dynamic_init).first != nullptr;
+  uint32_t type_id = 0, typeinfo = 0, destructor = 0;
+  if (tsp != nullptr && tsp->type != nullptr) {
+    type_id = emit_type(tsp->type, 0);
+    if (type_id == 0) { report_incomplete_snapshot(); return; }
+#if DO_IL_LOWERING
+    a_type_ptr t = object_initializer_type(tsp->type);
+    if (t != nullptr && t->typeinfo_var != nullptr) {
+      a_variable_ptr v = t->typeinfo_var;
+      const char *raw = source_name(v->source_corresp);
+      typeinfo = emit_symbol(v, 2, raw != nullptr ?
+          declaration_name(v->source_corresp, false) : "<throw-typeinfo>");
+      if (typeinfo == 0 || emit_variable_type(v) == 0) {
+        report_incomplete_snapshot(); return;
+      }
+    }
+#endif
+  }
+  if (tsp != nullptr && tsp->destructor != nullptr) {
+    a_routine_ptr r = tsp->destructor;
+    const char *raw = source_name(r->source_corresp);
+    destructor = emit_symbol(r, 1, raw != nullptr ?
+        declaration_name(r->source_corresp, true, true) : "<throw-destructor>");
+    if (destructor == 0) { report_incomplete_snapshot(); return; }
+    emit_routine_type(r);
+  }
+  emit_record(RECORD_NATIVE_EH_THROW,
+      {txt(function),txt(statement),num(role),txt(path),
+       has_thrown ? txt(path + ".0") : absent(),
+       type_id ? num(type_id) : absent(),
+       typeinfo ? num(typeinfo) : absent(),
+       destructor ? num(destructor) : absent()});
+}
+
 // Export native variant-specific information after its original node.
 // The context identifies the owning tree, without overloading ordinary
 // operation discriminants or substituting a type operand for its result type.
@@ -2788,6 +2849,7 @@ static bool emit_expr_node(an_expr_node_ptr node, const std::string &function,
               static_cast<uint32_t>(node->kind));
   emit_expression_variant(node,0,function,stmt_path,0,0,path);
   emit_retained_eh_construct(node,function,stmt_path,0,path);
+  emit_native_eh_throw(node,function,stmt_path,0,path);
   // EDG may wrap an illegal implicit C pointer conversion in eok_cast,
   // leaving only the converted result type visible to the call operand
   // validator (e.g. int** -> const int**). Preserve the original C pointer
@@ -2939,6 +3001,7 @@ static bool emit_control_expr_node(an_expr_node_ptr node, const std::string &fun
                    symbol ? num(symbol) : absent()});
   emit_expression_variant(node,1,function,statement,0,role,path);
   emit_retained_eh_construct(node,function,statement,role,path);
+  emit_native_eh_throw(node,function,statement,role,path);
   const auto children = children_of(node);
   uint32_t native_child_count = 0;
   std::size_t counted_children=0;
@@ -5093,6 +5156,10 @@ extern "C" unsigned edgcpp_codegen_kind(unsigned category, unsigned value)
         value == static_cast<unsigned>(enk_initializer)) return 5;
     if (value == static_cast<unsigned>(enk_c11_generic)) return 6;
     if (value == static_cast<unsigned>(enk_constant)) return 7;
+  } else if (category == 10) {
+    // Distinguish an original throw node so its supplement operands
+    // (record 123) can be required exactly once per occurrence.
+    if (value == static_cast<unsigned>(enk_throw)) return 1;
   }
   return 0;
 }

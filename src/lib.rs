@@ -120,6 +120,8 @@ pub struct Il {
     pub native_eh_cleanup_states: Vec<retained_eh::NativeEhCleanupState>,
     pub native_eh_owners: Vec<retained_eh::NativeEhOwner>,
     pub native_eh_action_targets: Vec<retained_eh::NativeEhActionTarget>,
+    /// Native throw supplement operands; not an executable throw plan.
+    pub native_eh_throws: Vec<retained_eh::NativeEhThrow>,
     /// Native flags retained for each emitted statement.
     pub statement_attributes: Vec<StatementAttributes>,
     /// Additional expressions on structured controls (e.g. for increments).
@@ -1747,6 +1749,7 @@ struct WireSeen {
     file_scope_runtime_link_variables: HashSet<SymbolId>,
     file_scope_dynamic_init_owner_variables: HashSet<SymbolId>,
     native_retained_eh_construct_keys: HashSet<(String,String,u32,String)>,
+    native_eh_throw_keys: HashSet<(String,String,u32,String)>,
     native_expression_variant_keys: HashSet<(NativeExpressionOwner,String)>,
     native_expression_string_keys: HashSet<(NativeExpressionOwner,String)>,
     native_expression_address_keys: HashSet<(NativeExpressionOwner,String)>,
@@ -1927,6 +1930,7 @@ fn callback_record_count(il: &Il, kind: u32) -> Option<usize> {
         120 => Some(il.literal_identities.len()),
         121 => Some(il.native_expression_string_images.len()),
         122 => Some(il.native_expression_addresses.len()),
+        123 => Some(il.native_eh_throws.len()),
         53 => Some(il.statement_switch_cases.len()),
         18 => Some(il.calls.len()),
         70 => Some(il.implicit_pointer_casts.len()),
@@ -2317,6 +2321,28 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
                 [d.owner,d.variable,d.destructor].into_iter().flatten()
                     .any(|s|!seen.symbols.contains(&s)) {return;}
             output.native_file_init_identities.push(d);
+        }
+        123 => {
+            let (Some(function),Some(statement_path),Some(role),Some(path))=
+                (t(0),t(1),n(2),t(3)) else {return;};
+            let thrown=t(4);
+            let thrown_type=n(5).map(TypeId);
+            let typeinfo=n(6).map(SymbolId);
+            let destructor=n(7).map(SymbolId);
+            let expected_thrown=format!("{path}.0");
+            if function.is_empty() || statement_path.is_empty() || path.is_empty() ||
+                role>4 ||
+                thrown.as_deref().is_some_and(|p|p!=expected_thrown.as_str()) ||
+                thrown_type.is_some_and(|id|!seen.types.contains(&id)) ||
+                typeinfo.is_some_and(|id|!seen.symbols.contains(&id)) ||
+                destructor.is_some_and(|id|!seen.symbols.contains(&id)) ||
+                !seen.native_eh_throw_keys.insert((
+                    function.clone(),statement_path.clone(),role,path.clone())) {
+                return;
+            }
+            output.native_eh_throws.push(retained_eh::NativeEhThrow {
+                function,statement_path,role,path,thrown,thrown_type,typeinfo,destructor,
+            });
         }
         118 => {
             let (Some(function),Some(statement_path),Some(role),Some(path),Some(routine),Some(target))=
@@ -5463,6 +5489,7 @@ fn validate_complete_native_snapshot(il:&Il) -> Result<(),Error> {
        retained_eh::validate_native_catch_handlers(il).is_err() ||
        retained_eh::validate_native_eh_cleanup_states(il).is_err() ||
        retained_eh::validate_native_eh_action_targets(il).is_err() ||
+       retained_eh::validate_native_eh_throw_operands(il).is_err() ||
        validate_native_expression_variant_coverage(il).is_err() ||
        validate_native_supplemental_root_admission(il).is_err() ||
        validate_constructor_init_provenance(il).is_err() ||
