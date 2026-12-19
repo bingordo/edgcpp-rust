@@ -933,6 +933,18 @@ static void emit_type_suffix(a_type_ptr type,uint32_t id,unsigned relation,uint3
        (type->variant.float_kind == fk_double && type->size == 8))) {
     emit_record(57, {num(id), num(type->size * 8)});
   }
+  // Preserve the native extended floating kind independently from object
+  // size so SysV x86-64 long double is never confused with __float128.
+  if (type->kind == tk_float && !type->incomplete) {
+    unsigned extended_kind = 0;
+    if (type->variant.float_kind == fk_long_double) extended_kind = 1;
+    else if (type->variant.float_kind == fk_float80) extended_kind = 2;
+    else if (type->variant.float_kind == fk_float128 ||
+             type->variant.float_kind == fk_std_float128) extended_kind = 3;
+    if (extended_kind != 0)
+      emit_record(RECORD_NATIVE_EXTENDED_FLOAT_TYPE,
+                  {num(id), num(extended_kind)});
+  }
   // Certify whether native records 43/46/57 must be present. These EDG
   // predicates are independently evaluated from source type properties;
   // never infer presence from the records that reached the Rust callback.
@@ -2598,6 +2610,26 @@ static bool standard_float_image(a_constant_ptr c, a_type_ptr ty,
   }
   return false;
 }
+// Exact x87 80-bit image of an EDG long-double constant. EDG stores the
+// target-format value in an_internal_float_value bytes; for little-endian
+// 80-bit target long double the first ten bytes are the exact little-endian
+// x87 value and the remaining bytes are padding. Never round-trip through a
+// host floating value. Other targets emit nothing and consumers fail closed.
+static bool x87_long_double_image(a_constant_ptr c, a_type_ptr ty,
+                                  uint64_t &low, uint64_t &high)
+{
+  if (!TARG_HAS_IEEE_FLOATING_POINT || !host_little_endian ||
+      targ_ldbl_mant_dig != 64 || targ_sizeof_long_double != 16 ||
+      c == nullptr || ty == nullptr || c->kind != ck_float ||
+      ty->kind != tk_float || ty->variant.float_kind != fk_long_double ||
+      ty->size != 16 || ty->alignment != 16) return false;
+  low = 0;
+  for (unsigned i = 0; i < 8; ++i)
+    low |= static_cast<uint64_t>(c->variant.float_value.bytes[i]) << (8 * i);
+  high = static_cast<uint64_t>(c->variant.float_value.bytes[8]) |
+         (static_cast<uint64_t>(c->variant.float_value.bytes[9]) << 8);
+  return true;
+}
 static uint32_t native_eh_owner_id(const void *owner)
 {
   if (owner==nullptr || current_dynamic_init_routine==0) return 0;
@@ -2987,6 +3019,14 @@ static bool emit_expr_node(an_expr_node_ptr node, const std::string &function,
                            fp_width, fp_bits)) {
     emit_record(58, {txt(function), txt(stmt_path), txt(path),
                      num(type_id), num(fp_width), num(fp_bits)});
+  }
+  uint64_t ld_low = 0, ld_high = 0;
+  if (has_constant && type_id != 0 &&
+      x87_long_double_image(node->variant.constant.ptr, node->type,
+                            ld_low, ld_high)) {
+    emit_record(RECORD_LONG_DOUBLE_CONSTANT,
+                {txt(function), txt(stmt_path), txt(path),
+                 num(type_id), num(ld_low), num(ld_high)});
   }
   if (has_constant) {
     const auto address = native_symbol_address(node->variant.constant.ptr,false);
@@ -3876,6 +3916,15 @@ static void emit_statements(a_statement_ptr head, const std::string &function,
             emit_record(59, {txt(function), txt(path),
                              num(variable_symbol), num(type_id),
                              num(width), num(bits)});
+          }
+          uint64_t ld_low = 0, ld_high = 0;
+          if (type_id != 0 &&
+              x87_long_double_image(init->variant.constant.ptr, ty,
+                                    ld_low, ld_high)) {
+            emit_record(RECORD_LONG_DOUBLE_INITIALIZER,
+                        {txt(function), txt(path),
+                         num(variable_symbol), num(type_id),
+                         num(ld_low), num(ld_high)});
           }
         }
         // Constant scalar initializers do not own an expression tree.
@@ -4790,6 +4839,14 @@ static void collect_scope_contents(a_scope_ptr scope,const std::string &prefix)
           emit_record(60, {num(symbol_id), num(type_id),
                            num(width), num(bits)});
         }
+        uint64_t ld_low = 0, ld_high = 0;
+        if (type_id != 0 &&
+            x87_long_double_image(v->initializer.constant, v->type,
+                                  ld_low, ld_high)) {
+          emit_record(RECORD_LONG_DOUBLE_GLOBAL_INITIALIZER,
+                      {num(symbol_id), num(type_id),
+                       num(ld_low), num(ld_high)});
+        }
       }
       if (v->init_kind == initk_static && v->initializer.constant != nullptr) {
         std::string hex;
@@ -5341,6 +5398,12 @@ extern "C" unsigned edgcpp_codegen_kind(unsigned category, unsigned value)
     // Distinguish an original throw node so its supplement operands
     // (record 123) can be required exactly once per occurrence.
     if (value == static_cast<unsigned>(enk_throw)) return 1;
+  } else if (category == 11) {
+    // Stable native extended float-kind marker for record 124.
+    if (value == static_cast<unsigned>(fk_long_double)) return 1;
+    if (value == static_cast<unsigned>(fk_float80)) return 2;
+    if (value == static_cast<unsigned>(fk_float128) ||
+        value == static_cast<unsigned>(fk_std_float128)) return 3;
   }
   return 0;
 }

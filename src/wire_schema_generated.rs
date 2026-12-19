@@ -132,6 +132,10 @@ fn expected_wire_field_count(kind: u32) -> Option<usize> {
         121 => Some(10),
         122 => Some(11),
         123 => Some(8),
+        124 => Some(2),
+        125 => Some(6),
+        126 => Some(6),
+        127 => Some(4),
         _ => None,
     }
 }
@@ -261,6 +265,10 @@ fn expected_wire_field_tag_masks(kind: u32) -> Option<&'static [u8]> {
         121 => Some(&[4, 3, 3, 5, 4, 2, 4, 2, 4, 5]),
         122 => Some(&[4, 3, 3, 5, 4, 2, 4, 4, 4, 8, 4]),
         123 => Some(&[2, 2, 4, 2, 3, 5, 5, 5]),
+        124 => Some(&[4, 4]),
+        125 => Some(&[2, 2, 2, 4, 4, 4]),
+        126 => Some(&[2, 2, 4, 4, 4, 4]),
+        127 => Some(&[4, 4, 4, 4]),
         _ => None,
     }
 }
