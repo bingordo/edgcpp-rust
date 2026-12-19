@@ -1126,6 +1126,31 @@ impl Graph {
                 return Err(GraphError::InvalidNativeScalarMetadataProof(info.id));
             }
         }
+        let mut extended=HashMap::with_capacity(il.native_extended_float_types.len());
+        for info in &il.native_extended_float_types {
+            if kinds.get(&info.id)!=Some(&0) || floats.contains_key(&info.id) ||
+               extended.insert(info.id,info.kind).is_some() {
+                return Err(GraphError::InvalidNativeScalarMetadataProof(info.id));
+            }
+        }
+        for info in &il.long_double_constants {
+            if extended.get(&info.ty)!=Some(&crate::NativeFloatKind::LongDouble) ||
+               info.bits>>80!=0 {
+                return Err(GraphError::InvalidNativeScalarMetadataProof(info.ty));
+            }
+        }
+        for info in &il.long_double_initializers {
+            if extended.get(&info.ty)!=Some(&crate::NativeFloatKind::LongDouble) ||
+               info.bits>>80!=0 {
+                return Err(GraphError::InvalidNativeScalarMetadataProof(info.ty));
+            }
+        }
+        for info in &il.long_double_global_initializers {
+            if extended.get(&info.ty)!=Some(&crate::NativeFloatKind::LongDouble) ||
+               info.bits>>80!=0 {
+                return Err(GraphError::InvalidNativeScalarMetadataProof(info.ty));
+            }
+        }
         let mut signed=std::collections::HashSet::new();
         for &id in &il.signed_i64_types {
             if kinds.get(&id)!=Some(&1) || !signed.insert(id) {
@@ -1157,6 +1182,12 @@ impl Graph {
             if let Some(float)=floats.get(&ty.id) {
                 if layouts.get(&ty.id).is_some_and(|&bytes|
                     bytes != u64::from(float.bits)/8) {
+                    return Err(GraphError::InvalidNativeScalarMetadataProof(ty.id));
+                }
+            }
+            if let Some(kind)=extended.get(&ty.id) {
+                if *kind==crate::NativeFloatKind::LongDouble &&
+                    layouts.get(&ty.id).is_some_and(|&bytes| bytes!=16) {
                     return Err(GraphError::InvalidNativeScalarMetadataProof(ty.id));
                 }
             }
@@ -5511,7 +5542,7 @@ mod tests {
                 routine,scope:i,symbol,ty:TypeId(1),
                 storage_class:0,compiler_generated:false,
                 static_storage:true,structured_binding:false,
-                handler_parameter:false,
+                handler_parameter:false,cleanup:None,
             });
             il.static_local_owners.push(StaticLocalOwner{routine,symbol});
             il.object_lifetimes.push(ObjectLifetime{

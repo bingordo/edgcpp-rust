@@ -208,6 +208,9 @@ pub struct Il {
     pub c_integer_types: Vec<CIntegerType>,
     /// Source-verified standard C binary FP metadata (native wire event 57).
     pub c_float_types: Vec<CFloatType>,
+    /// Completed non-standard EDG floating types with their native kind
+    /// (native wire event 124). Never inferred from object size.
+    pub native_extended_float_types: Vec<NativeFloatType>,
     /// One EDG-native event 76 per type certifies whether integer ABI,
     /// standard float ABI and signed-i64 provenance records must exist.
     pub native_scalar_proofs: Vec<NativeScalarMetadataProof>,
@@ -217,6 +220,12 @@ pub struct Il {
     pub float_initializers: Vec<FloatInitializer>,
     /// Byte-exact native IEEE file-scope definition image, event 60.
     pub global_float_initializers: Vec<GlobalFloatInitializer>,
+    /// Exact 80-bit x87 long-double source literal images, event 125.
+    pub long_double_constants: Vec<LongDoubleConstant>,
+    /// Exact 80-bit x87 long-double local initializer images, event 126.
+    pub long_double_initializers: Vec<LongDoubleInitializer>,
+    /// Exact 80-bit x87 long-double global initializer images, event 127.
+    pub long_double_global_initializers: Vec<LongDoubleGlobalInitializer>,
     pub global_variables: Vec<GlobalVariable>,
     /// EDG's nonreal/template/prototype classification of each file-scope variable.
     pub global_materializations: Vec<GlobalMaterialization>,
@@ -435,6 +444,45 @@ pub struct NativeScalarMetadataProof {
 pub struct CFloatType {
     pub id: TypeId,
     pub bits: u8,
+}
+/// Native EDG extended floating-point kind, independent of object size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeFloatKind {
+    LongDouble,
+    Float80,
+    Float128,
+}
+/// One completed non-standard EDG floating type (native wire event 124).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeFloatType {
+    pub id: TypeId,
+    pub kind: NativeFloatKind,
+}
+/// Exact 80-bit x87 long-double literal image keyed by expression path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LongDoubleConstant {
+    pub function: String,
+    pub statement_path: String,
+    pub path: String,
+    pub ty: TypeId,
+    /// 80-bit little-endian x87 value; upper 48 bits of the u128 are zero.
+    pub bits: u128,
+}
+/// Exact 80-bit x87 long-double local initializer image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LongDoubleInitializer {
+    pub function: String,
+    pub statement_path: String,
+    pub symbol: SymbolId,
+    pub ty: TypeId,
+    pub bits: u128,
+}
+/// Exact 80-bit x87 long-double file-scope initializer image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LongDoubleGlobalInitializer {
+    pub symbol: SymbolId,
+    pub ty: TypeId,
+    pub bits: u128,
 }
 /// Exact EDG ck_float payload of a primary expression, keyed by full
 /// function/statement/expression path to prevent cross-expression aliasing.
@@ -1714,6 +1762,7 @@ struct WireSeen {
     layouts: HashSet<TypeId>,
     c_integer_types: HashSet<TypeId>,
     c_float_types: HashSet<TypeId>,
+    native_extended_float_types: HashSet<TypeId>,
     /// Event 58 is unique per primary source expression (not per IEEE value).
     float_constant_sites: HashSet<(String,String,String)>,
     /// Event 59 is unique per local source initialization site and symbol.
@@ -1889,6 +1938,10 @@ fn callback_record_count(il: &Il, kind: u32) -> Option<usize> {
         58 => Some(il.float_constants.len()),
         59 => Some(il.float_initializers.len()),
         60 => Some(il.global_float_initializers.len()),
+        124 => Some(il.native_extended_float_types.len()),
+        125 => Some(il.long_double_constants.len()),
+        126 => Some(il.long_double_initializers.len()),
+        127 => Some(il.long_double_global_initializers.len()),
         // Record 61/62 decoding already exists below. Without these counts,
         // rejected native events are silently dropped instead of marking the
         // compilation malformed.
@@ -2831,8 +2884,69 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
         57 => {
             let (Some(id),Some(bits))=(n(0),n(1)) else {return;};
             if id==0 || !matches!(bits,32|64) ||
-                !seen.c_float_types.insert(TypeId(id)) {return;}
+                !seen.c_float_types.insert(TypeId(id)) ||
+                seen.native_extended_float_types.contains(&TypeId(id)) {return;}
             output.c_float_types.push(CFloatType{id:TypeId(id),bits:bits as u8});
+        }
+        124 => {
+            let (Some(id),Some(kind))=(n(0),n(1)) else {return;};
+            let kind=match kind {
+                1=>NativeFloatKind::LongDouble,
+                2=>NativeFloatKind::Float80,
+                3=>NativeFloatKind::Float128,
+                _=>return,
+            };
+            if id==0 ||
+                !seen.native_extended_float_types.insert(TypeId(id)) ||
+                seen.c_float_types.contains(&TypeId(id)) {return;}
+            output.native_extended_float_types.push(NativeFloatType {
+                id:TypeId(id),kind,
+            });
+        }
+        125 => {
+            let (Some(function),Some(statement_path),Some(path),
+                 Some(ty),Some(low),Some(high)) =
+                (t(0),t(1),t(2),n(3),fields[4].unsigned(),fields[5].unsigned())
+                else {return;};
+            if function.is_empty() || statement_path.is_empty() ||
+                path.is_empty() || ty==0 || high>u64::from(u16::MAX) ||
+                !seen.float_constant_sites.insert((
+                    function.clone(),statement_path.clone(),path.clone())) {
+                return;
+            }
+            output.long_double_constants.push(LongDoubleConstant {
+                function,statement_path,path,ty:TypeId(ty),
+                bits:u128::from(low) | (u128::from(high)<<64),
+            });
+        }
+        126 => {
+            let (Some(function),Some(statement_path),Some(symbol),
+                 Some(ty),Some(low),Some(high)) =
+                (t(0),t(1),n(2),n(3),fields[4].unsigned(),fields[5].unsigned())
+                else {return;};
+            if function.is_empty() || statement_path.is_empty() ||
+                symbol==0 || ty==0 || high>u64::from(u16::MAX) ||
+                !seen.float_initializer_sites.insert((
+                    function.clone(),statement_path.clone(),SymbolId(symbol))) {
+                return;
+            }
+            output.long_double_initializers.push(LongDoubleInitializer {
+                function,statement_path,symbol:SymbolId(symbol),ty:TypeId(ty),
+                bits:u128::from(low) | (u128::from(high)<<64),
+            });
+        }
+        127 => {
+            let (Some(symbol),Some(ty),Some(low),Some(high)) =
+                (n(0),n(1),fields[2].unsigned(),fields[3].unsigned())
+                else {return;};
+            if symbol==0 || ty==0 || high>u64::from(u16::MAX) ||
+                !seen.global_float_images.insert(SymbolId(symbol)) {
+                return;
+            }
+            output.long_double_global_initializers.push(LongDoubleGlobalInitializer {
+                symbol:SymbolId(symbol),ty:TypeId(ty),
+                bits:u128::from(low) | (u128::from(high)<<64),
+            });
         }
         58 => {
             let (Some(function),Some(statement_path),Some(path),
@@ -7184,6 +7298,63 @@ mod tests {
     }
 
     #[test]
+    fn long_double_wire_preserves_kind_and_exact_80bit_images() {
+        let text = |v:&'static [u8]| WireField {
+            data:v.as_ptr(),length:v.len(),value:0,tag:wire_tags::TEXT,
+        };
+        let num = |value| WireField {
+            data:std::ptr::null(),length:0,value,tag:wire_tags::UNSIGNED,
+        };
+        let mut state=Collector::default();
+        let kind=[num(7),num(1)];
+        let constant=[text(b"f"),text(b"0.block.1"),text(b"0.1"),
+                      num(7),num(0x0123_4567_89ab_cdef),num(0x8001)];
+        let initializer=[text(b"f"),text(b"0.block.2"),num(17),
+                         num(7),num(0x1111_2222_3333_4444),num(0x7fff)];
+        let global=[num(23),num(7),num(0x5555_6666_7777_8888),num(0xffff)];
+        unsafe {
+            for (kind_id,fields) in [
+                (124,&kind[..]),(125,&constant[..]),
+                (126,&initializer[..]),(127,&global[..]),
+            ] {
+                collect((&mut state as *mut Collector).cast(),kind_id,
+                        fields.as_ptr(),fields.len(),0);
+            }
+        }
+        assert!(!state.malformed);
+        assert_eq!(state.il.native_extended_float_types,
+            vec![NativeFloatType{id:TypeId(7),kind:NativeFloatKind::LongDouble}]);
+        assert_eq!(state.il.long_double_constants,
+            vec![LongDoubleConstant{function:"f".into(),
+                statement_path:"0.block.1".into(),path:"0.1".into(),
+                ty:TypeId(7),bits:0x8001_0123_4567_89ab_cdefu128}]);
+        assert_eq!(state.il.long_double_initializers,
+            vec![LongDoubleInitializer{function:"f".into(),
+                statement_path:"0.block.2".into(),symbol:SymbolId(17),
+                ty:TypeId(7),bits:0x7fff_1111_2222_3333_4444u128}]);
+        assert_eq!(state.il.long_double_global_initializers,
+            vec![LongDoubleGlobalInitializer{symbol:SymbolId(23),
+                ty:TypeId(7),bits:0xffff_5555_6666_7777_8888u128}]);
+        let mut malformed=Collector::default();
+        let bad_high=[num(8),num(1),num(7),num(0),num(1),num(0x1_0000)];
+        unsafe {
+            collect((&mut malformed as *mut Collector).cast(),127,
+                    bad_high.as_ptr(),bad_high.len(),0);
+        }
+        assert!(malformed.malformed);
+        assert!(malformed.il.long_double_global_initializers.is_empty());
+        let mut conflicting=Collector::default();
+        let standard=[num(7),num(32)];
+        unsafe {
+            collect((&mut conflicting as *mut Collector).cast(),57,
+                    standard.as_ptr(),standard.len(),0);
+            collect((&mut conflicting as *mut Collector).cast(),124,
+                    kind.as_ptr(),kind.len(),0);
+        }
+        assert!(conflicting.malformed);
+        assert!(conflicting.il.native_extended_float_types.is_empty());
+    }
+    #[test]
     fn m14_standard_float_wire_is_additive_and_strict() {
         let number = |value| WireField {
             data: std::ptr::null(), length:0, value, tag:2,
@@ -7492,7 +7663,7 @@ mod tests {
                 collect((&mut state as *mut Collector).cast(), 30,
                         values.as_ptr(), values.len(), 0);
             }
-            for values in [local, local_cleanup, local_no_cleanup] {
+            for values in [&local[..], &local_cleanup[..], &local_no_cleanup[..]] {
                 collect((&mut state as *mut Collector).cast(), 31,
                         values.as_ptr(), values.len(), 0);
             }
