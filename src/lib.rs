@@ -765,6 +765,14 @@ pub struct RoutineAttributes {
     /// GNU `__attribute__((weak))` applied to this routine. Mirrors the
     /// `is_weak` bit of the per-global record 100 encoding.
     pub is_weak: bool,
+    /// Effective C++ `noexcept` specification: EDG's
+    /// `an_exception_specification` on the routine type supplement
+    /// reports a noexcept form that is determined and cannot evaluate
+    /// to false (il_def.h `is_noexcept`/`throw_any`; declarator.c
+    /// `scan_noexcept_arg` sets `throw_any` for a false, error, or
+    /// template-dependent argument). Bare `noexcept` qualifies;
+    /// `noexcept(false)` and dependent/indeterminate specs do not.
+    pub is_noexcept: bool,
     /// Whether an explicit GNU section attribute names `section`. Present
     /// exactly when `section` is `Some`, mirroring record 100 validation.
     pub has_explicit_section: bool,
@@ -2370,8 +2378,18 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
                 (1,Some(region))=>retained_eh::CleanupReference::Region(region),
                 _=>return,
             };
+            let guard_variable=n(7).map(SymbolId);
+            let guard_link_name=t(8);
+            if guard_variable.is_some_and(|g|g.0==0||!seen.symbols.contains(&g)) ||
+                (guard_variable.is_some() &&
+                    !matches!(reference,retained_eh::CleanupReference::DynamicInit(Some(_)))) ||
+                (guard_link_name.is_some() && guard_variable.is_none()) ||
+                guard_link_name.as_deref().is_some_and(|s|s.is_empty()||s.contains('\0')) {
+                return;
+            }
             output.native_eh_cleanup_states.push(retained_eh::NativeEhCleanupState {
                 function,statement_path,role,path,routine,reference,
+                guard_variable,guard_link_name,
             });
         }
         115 => {
@@ -3391,7 +3409,7 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
             // Bits 2048 (GNU weak) and 4096 (explicit section) mirror the
             // record 100 per-global attribute encoding. The section text
             // must be present exactly when its bit is set, as in record 100.
-            if routine == 0 || flags & !8191 != 0 ||
+            if routine == 0 || flags & !16383 != 0 ||
                 section.is_some() != (flags & 4096 != 0) ||
                 section.as_ref().is_some_and(|s| s.is_empty() || s.contains('\0')) {
                 return;
@@ -3407,6 +3425,7 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
                 has_this_parameter: flags & 512 != 0,
                 compiler_generated: flags & 1024 != 0,
                 is_weak: flags & 2048 != 0,
+                is_noexcept: flags & 8192 != 0,
                 has_explicit_section: flags & 4096 != 0,
                 section,
             });
@@ -9294,8 +9313,8 @@ mod cxx5_virtual_entry_index_selection_tests {
             pure_virtual:false,is_override:false,is_final:false,
             overrides_base_member:false,is_inline:false,is_constexpr:false,
             defined:true,explicit_constructor:false,has_this_parameter:true,
-            compiler_generated:false,is_weak:false,has_explicit_section:false,
-            section:None,
+            compiler_generated:false,is_weak:false,is_noexcept:false,
+            has_explicit_section:false,section:None,
         });
         il.native_virtual_members.push(NativeVirtualMemberInfo {
             routine:SymbolId(9),owner:TypeId(4),
@@ -9409,8 +9428,8 @@ mod cxx5_prelower_virtual_call_origin_tests {
             pure_virtual:false,is_override:false,is_final:false,
             overrides_base_member:false,is_inline:false,is_constexpr:false,
             defined:true,explicit_constructor:false,has_this_parameter:true,
-            compiler_generated:false,is_weak:false,has_explicit_section:false,
-            section:None,
+            compiler_generated:false,is_weak:false,is_noexcept:false,
+            has_explicit_section:false,section:None,
         });
         il.native_virtual_members.push(NativeVirtualMemberInfo {
             routine:SymbolId(9),owner:TypeId(4),virtual_number:Some(0),
@@ -9537,8 +9556,8 @@ mod cxx5_virtual_member_info_wire_tests {
             pure_virtual:false,is_override:false,is_final:false,
             overrides_base_member:false,is_inline:false,is_constexpr:false,
             defined:true,explicit_constructor:false,has_this_parameter:true,
-            compiler_generated:false,is_weak:false,has_explicit_section:false,
-            section:None,
+            compiler_generated:false,is_weak:false,is_noexcept:false,
+            has_explicit_section:false,section:None,
         });
         il.type_object_sizes.push(TypeObjectSize {
             owner:TypeId(20),bytes:24,alignment:8,
@@ -9690,14 +9709,23 @@ mod routine_weak_section_wire_tests {
         let mut state = Collector::default();
         send22(&mut state, 7, 0, Some(b".text.probe"));
         assert!(state.malformed);
-        // Unknown flag bit above 8191: malformed.
+        // Unknown flag bit above 16383: malformed.
         let mut state = Collector::default();
-        send22(&mut state, 7, 8192, None);
+        send22(&mut state, 7, 16384, None);
         assert!(state.malformed);
         // Empty section name: malformed.
         let mut state = Collector::default();
         send22(&mut state, 7, 4096, Some(b""));
         assert!(state.malformed);
+    }
+
+    #[test]
+    fn noexcept_bit_decodes() {
+        let mut state = Collector::default();
+        send22(&mut state, 7, 128 | 8192, None);
+        assert!(!state.malformed);
+        let attr = &state.il.routine_attributes[0];
+        assert!(attr.is_noexcept && attr.defined && !attr.is_weak);
     }
 }
 

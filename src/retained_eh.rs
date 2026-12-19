@@ -224,6 +224,17 @@ pub struct NativeEhCleanupState {
     pub path: String,
     pub routine: crate::SymbolId,
     pub reference: CleanupReference,
+    /// Guard variable when the referenced dynamic-init entry is EDG's
+    /// local-static guard entry (`a_dynamic_init::
+    /// is_guard_var_for_local_static_var_init`, il_def.h); its
+    /// `variable` field. Absent for ordinary entries and in
+    /// GENERATE_EH_TABLES mode, where record 116 carries a region
+    /// number and no dynamic-init pointer exists on the node.
+    pub guard_variable: Option<crate::SymbolId>,
+    /// EDG's stored spelling (`a_variable::source_corresp.name`, the
+    /// same string record 61 exports) for `guard_variable`; absent
+    /// exactly when EDG stores no name for the guard variable.
+    pub guard_link_name: Option<String>,
 }
 
 /// Require exactly one payload per cleanup action and the correct routine
@@ -231,6 +242,10 @@ pub struct NativeEhCleanupState {
 pub fn validate_native_eh_cleanup_states(il: &Il) -> Result<(), Error> {
     let names: HashMap<_, _> = il.routine_identities.iter()
         .map(|r| (r.function.as_str(), r.routine)).collect();
+    let variables: HashMap<_, _> = il.symbols.iter()
+        .map(|s| (s.id, s.kind)).collect();
+    let link_names: HashMap<_, _> = il.symbol_link_names.iter()
+        .map(|l| (l.symbol, l.link_name.as_str())).collect();
     let mut expected = HashMap::new();
     for a in &il.native_retained_eh_constructs {
         let kind = RetainedEhKind::from_native(a.subkind).ok_or(Error::MalformedCallback)?;
@@ -248,7 +263,15 @@ pub fn validate_native_eh_cleanup_states(il: &Il) -> Result<(), Error> {
         if names.get(state.function.as_str()) != Some(&state.routine) ||
             matches!(state.reference, CleanupReference::DynamicInit(Some(0))) ||
             (kind == RetainedEhKind::InitializationCompleted &&
-                !matches!(state.reference, CleanupReference::DynamicInit(Some(_)))) {
+                !matches!(state.reference, CleanupReference::DynamicInit(Some(_)))) ||
+            (state.guard_variable.is_some() &&
+                !matches!(state.reference, CleanupReference::DynamicInit(Some(_)))) ||
+            state.guard_variable.is_some_and(|g| variables.get(&g) != Some(&2)) ||
+            (state.guard_link_name.is_some() && state.guard_variable.is_none()) ||
+            state.guard_link_name.as_deref().is_some_and(|n|
+                n.is_empty() || n.contains('\0')) ||
+            state.guard_link_name.as_deref().is_some_and(|n|
+                link_names.get(&state.guard_variable.unwrap()) != Some(&n)) {
             return Err(Error::MalformedCallback);
         }
     }
