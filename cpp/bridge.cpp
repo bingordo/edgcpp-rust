@@ -367,35 +367,75 @@ static uint32_t emit_symbol(const void *ptr, unsigned kind,
 // gate, regressions/gh-191). Test liveness by pointer range against the live
 // blocks in mem_region_table instead of dereferencing the symbol; a symbol in
 // no live block fails closed (no POD/trivial certificate).
-static bool symbol_in_live_region(a_symbol_ptr sym) {
-  static thread_local std::vector<std::pair<const char *, const char *>> ranges;
-  static thread_local a_memory_region_number cached_regions = 0;
-  if (ranges.empty() || cached_regions != size_of_mem_region_table) {
-    ranges.clear();
+static thread_local std::vector<std::pair<const char *, const char *>>
+    live_region_ranges;
+static thread_local a_memory_region_number live_region_cached_regions = 0;
+struct LiveClassRoutineFlags {
+  bool plain_allowed = true;
+  bool has_nontrivial_destructor = false;
+};
+// Class member routines may be hoisted to the file-scope routine list during
+// EDG lowering, leaving the class scope's routine list empty. Accumulate the
+// needed live routine facts as routines are emitted and resolve ownership.
+static thread_local std::unordered_map<const void *, LiveClassRoutineFlags>
+    live_class_routines;
+static thread_local std::unordered_map<uint32_t, a_type_ptr>
+    live_type_by_id;
+struct PendingClassProof {
+  uint32_t id;
+  a_type_ptr type;
+};
+static thread_local std::vector<PendingClassProof> pending_class_proofs;
+
+// Rebuild the live-block index at snapshot boundaries. EDG memory regions can
+// be freed or recycled between snapshot-collector invocations.
+static void invalidate_live_region_cache() {
+  live_region_ranges.clear();
+  live_region_cached_regions = 0;
+}
+
+static bool symbol_in_live_region(const void *ptr) {
+  if (ptr == nullptr) return false;
+  if (live_region_ranges.empty() ||
+      live_region_cached_regions != size_of_mem_region_table) {
+    live_region_ranges.clear();
     for (a_memory_region_number i = 0; i < size_of_mem_region_table; ++i) {
       for (a_mem_block_header_ptr hdr = mem_region_table[i]; hdr != nullptr;
            hdr = hdr->next) {
-        ranges.emplace_back(hdr->start_of_block, hdr->after_end_of_block);
+        live_region_ranges.emplace_back(hdr->start_of_block,
+                                        hdr->after_end_of_block);
       }
     }
-    std::sort(ranges.begin(), ranges.end());
-    cached_regions = size_of_mem_region_table;
+    std::sort(live_region_ranges.begin(), live_region_ranges.end());
+    live_region_cached_regions = size_of_mem_region_table;
   }
-  const char *p = reinterpret_cast<const char *>(sym);
+  const char *p = reinterpret_cast<const char *>(ptr);
   auto it = std::upper_bound(
-      ranges.begin(), ranges.end(), p,
+      live_region_ranges.begin(), live_region_ranges.end(), p,
       [](const char *value,
          const std::pair<const char *, const char *> &range) {
         return value < range.first;
       });
-  return it != ranges.begin() && p < std::prev(it)->second;
+  return it != live_region_ranges.begin() &&
+         p < std::prev(it)->second;
 }
 
+static bool live_class_type(a_type_ptr type) {
+  return type != nullptr && symbol_in_live_region(type) && !C_mode() &&
+         (type->kind == tk_class || type->kind == tk_struct);
+}
+
+// EDG frees its FRONT_END region before back_end(), so a source class's tag
+// symbol (`source_corresp.assoc_info`) and class-symbol supplement are
+// front-end-only storage. The retained type, class-type supplement, member
+// scope and field list stay in the live file-scope IL region. When the tag
+// symbol is gone, certify only from those live structures instead of reading
+// freed memory; system/template prototypes still fail closed below.
 static bool supported_concrete_class_proof_root(a_type_ptr type) {
   // C records do not have EDG C++ class symbols/supplements, even when
   // they use tk_struct; never inspect them through the C++ witness API.
   if (C_mode()) return false;
-  if (type == nullptr ||
+  if (type == nullptr || !symbol_in_live_region(type) ||
       (type->kind != tk_class && type->kind != tk_struct) ||
       type->incomplete ||
       type->variant.class_struct_union.is_nonreal_class ||
@@ -407,36 +447,149 @@ static bool supported_concrete_class_proof_root(a_type_ptr type) {
       // Such types were already rejected by that test when the
       // supplement was readable.
       type->variant.class_struct_union.is_template_class) return false;
+  const auto *extra = type->variant.class_struct_union.extra_info;
+  if (extra != nullptr) {
+    if (!symbol_in_live_region(extra)) return false;
+    if (extra->assoc_template != nullptr || extra->template_arg_list != nullptr)
+      return false;
+    if (extra->assoc_scope != nullptr &&
+        !symbol_in_live_region(extra->assoc_scope)) return false;
+  }
   a_symbol_ptr sym = symbol_for(type);
-  if (sym == nullptr || !symbol_in_live_region(sym) ||
-      sym->kind != sk_class_or_struct_tag) return false;
-  // A class tag symbol whose variant.type does not point back at this
-  // exact type has no initialized class supplement (predeclared and
-  // elaborated tag symbols exposed by system headers during the output
-  // snapshot). Dereferencing class_symbol_supp(sym) on such a symbol
-  // reads a garbage supplement pointer and crashes the bridge. Fail
-  // closed before touching the supplement. Pointer comparison only:
-  // never dereference the back-pointer value, which may be garbage.
-  if (sym->variant.class_struct_union.type != type) return false;
-  const auto *supplement = class_symbol_supp(sym);
-  // EDG's alloc_symbol() allocates the class symbol supplement with the
-  // very next pool allocation (set_symbol_kind()), so a supplement made
-  // by that path sits immediately after the symbol struct. Symbols
-  // reached at output time through template instantiation/prototype
-  // copying can instead carry an uninitialized extra_info field --
-  // pooled garbage that segfaults on dereference (observed
-  // nondeterministically under ASLR). Only dereference the supplement
-  // when it is at the allocation site EDG's own initializer uses;
-  // anything else fails closed. The static_assert pins the struct size
-  // this adjacency relies on in the pinned EDG build: if a future EDG
-  // build changes it, compilation fails here instead of silently
-  // rejecting every class proof.
-  static_assert(sizeof(a_symbol) == 0x80,
-                "class symbol supplement adjacency assumes sizeof(a_symbol) == 0x80");
-  if (supplement != reinterpret_cast<const a_class_symbol_supplement *>(
-                        reinterpret_cast<const char *>(sym) + sizeof(a_symbol)))
+  if (sym != nullptr && symbol_in_live_region(sym)) {
+    if (sym->kind != sk_class_or_struct_tag) return false;
+    // A class tag symbol whose variant.type does not point back at this
+    // exact type has no initialized class supplement (predeclared and
+    // elaborated tag symbols exposed by system headers during the output
+    // snapshot). Dereferencing class_symbol_supp(sym) on such a symbol
+    // reads a garbage supplement pointer and crashes the bridge. Fail
+    // closed before touching the supplement. Pointer comparison only:
+    // never dereference the back-pointer value, which may be garbage.
+    if (sym->variant.class_struct_union.type != type) return false;
+    const auto *supplement = class_symbol_supp(sym);
+    // EDG's alloc_symbol() allocates the class symbol supplement with the
+    // very next pool allocation (set_symbol_kind()), so a supplement made
+    // by that path sits immediately after the symbol struct. Symbols
+    // reached at output time through template instantiation/prototype
+    // copying can instead carry an uninitialized extra_info field --
+    // pooled garbage that segfaults on dereference (observed
+    // nondeterministically under ASLR). Only dereference the supplement
+    // when it is at the allocation site EDG's own initializer uses;
+    // anything else fails closed. The static_assert pins the struct size
+    // this adjacency relies on in the pinned EDG build: if a future EDG
+    // build changes it, compilation fails here instead of silently
+    // rejecting every class proof.
+    static_assert(sizeof(a_symbol) == 0x80,
+                  "class symbol supplement adjacency assumes sizeof(a_symbol) == 0x80");
+    if (supplement != reinterpret_cast<const a_class_symbol_supplement *>(
+                          reinterpret_cast<const char *>(sym) + sizeof(a_symbol)))
+      return false;
+    return supplement != nullptr && symbol_in_live_region(supplement) &&
+           supplement->class_template == nullptr;
+  }
+  // Frontend-only tag symbol: require a live source-named class type with a
+  // live structural supplement and member scope (tagless storage takes the
+  // separate certificate path below).
+  return extra != nullptr && extra->assoc_scope != nullptr &&
+         source_name(type->source_corresp) != nullptr;
+}
+
+// Walk live fields/scope routines without touching frontend-only symbol state.
+static bool live_special_member_is_user_provided(a_routine_ptr rp) {
+  bool result = !rp->compiler_generated;
+  if (result && rp->is_defaulted) result = rp->defined_outside_of_parent;
+  return result;
+}
+
+static void record_live_class_routine(a_routine_ptr rp, a_type_ptr owner) {
+  if (rp == nullptr || owner == nullptr || !symbol_in_live_region(rp) ||
+      !symbol_in_live_region(owner)) return;
+  auto &flags = live_class_routines[owner];
+  if (rp->is_virtual || rp->pure_virtual) flags.plain_allowed = false;
+  switch (rp->special_kind) {
+    case sfk_constructor:
+      if (live_special_member_is_user_provided(rp) || rp->is_deleted ||
+          (!rp->is_trivial_default_constructor &&
+           !rp->is_trivial_copy_function)) {
+        flags.plain_allowed = false;
+      }
+      break;
+    case sfk_destructor:
+      if (!rp->is_trivial_destructor && !rp->is_deleted)
+        flags.has_nontrivial_destructor = true;
+      if (live_special_member_is_user_provided(rp) || rp->is_deleted ||
+          !rp->is_trivial_destructor) {
+        flags.plain_allowed = false;
+      }
+      break;
+    case sfk_operator:
+      if (live_special_member_is_user_provided(rp) || rp->is_deleted ||
+          !rp->is_trivial_copy_function) {
+        flags.plain_allowed = false;
+      }
+      break;
+    case sfk_none:
+      break;
+    default:
+      flags.plain_allowed = false;
+      break;
+  }
+}
+
+static bool live_plain_field_type(a_type_ptr type,
+                                  std::unordered_set<const void *> &active);
+
+static bool live_plain_cpp_record(a_type_ptr type,
+                                  std::unordered_set<const void *> &active) {
+  if (!live_class_type(type) ||
+      !supported_concrete_class_proof_root(type)) return false;
+  if (!active.insert(type).second) return false;
+  const auto *extra = type->variant.class_struct_union.extra_info;
+  const auto routine_flags = live_class_routines.find(type);
+  if (extra == nullptr || !symbol_in_live_region(extra) ||
+      extra->assoc_scope == nullptr || !symbol_in_live_region(extra->assoc_scope) ||
+      extra->base_classes != nullptr || extra->direct_base_classes != nullptr ||
+      extra->has_field_initializer || extra->is_lambda_closure_class ||
+      type->variant.class_struct_union.any_virtual_functions ||
+      type->variant.class_struct_union.any_virtual_base_classes ||
+      type->variant.class_struct_union.any_virtual_functions_including_in_base_classes ||
+      extra->assoc_template != nullptr || extra->template_arg_list != nullptr ||
+      extra->assoc_scope->variables != nullptr ||
+      (routine_flags != live_class_routines.end() &&
+       !routine_flags->second.plain_allowed)) {
+    active.erase(type);
     return false;
-  return supplement != nullptr && supplement->class_template == nullptr;
+  }
+  std::unordered_set<const void *> fields;
+  for (a_field_ptr field = type->variant.class_struct_union.field_list;
+       field != nullptr; field = field->next) {
+    if (!symbol_in_live_region(field) || !fields.insert(field).second ||
+        !live_plain_field_type(field->type, active)) {
+      active.erase(type);
+      return false;
+    }
+  }
+  active.erase(type);
+  return true;
+}
+
+static bool live_plain_field_type(a_type_ptr type,
+                                  std::unordered_set<const void *> &active) {
+  if (type == nullptr || !symbol_in_live_region(type)) return false;
+  if (type->kind == tk_typeref)
+    return live_plain_field_type(type->variant.typeref.type, active);
+  if (type->kind == tk_array)
+    return live_plain_field_type(type->variant.array.element_type, active);
+  if (type->kind == tk_class || type->kind == tk_struct)
+    return live_plain_cpp_record(type, active);
+  switch (type->kind) {
+    case tk_integer:
+    case tk_float:
+    case tk_pointer:
+      return true;
+    default:
+      return false;
+  }
 }
 
 // C++5: EDG's source-lowered C back end can describe a complete anonymous
@@ -584,22 +737,36 @@ static bool plain_cpp_record(a_type_ptr type) {
   if (C_mode()) return false;
   if (!supported_concrete_class_proof_root(type)) return false;
   const auto *extra = type->variant.class_struct_union.extra_info;
-  if (extra == nullptr || extra->assoc_scope == nullptr ||
+  if (extra == nullptr || !symbol_in_live_region(extra) ||
+      extra->assoc_scope == nullptr ||
+      !symbol_in_live_region(extra->assoc_scope) ||
+      extra->base_classes != nullptr ||
       extra->direct_base_classes != nullptr ||
       extra->has_field_initializer || extra->is_lambda_closure_class ||
       type->variant.class_struct_union.any_virtual_functions ||
       type->variant.class_struct_union.any_virtual_base_classes ||
       extra->assoc_scope->variables != nullptr) return false;
+  a_symbol_ptr sym = symbol_for(type);
+  const bool semantic_symbol_live =
+      sym != nullptr && symbol_in_live_region(sym) &&
+      sym->kind == sk_class_or_struct_tag &&
+      sym->variant.class_struct_union.type == type;
   // The runtime routine list and source declaration list can both be
   // pruned by EDG. Use its authoritative *semantic* C++ class property:
   // a POD/trivial class cannot have a user-provided nontrivial constructor,
   // destructor or initializer. This survives constructor inlining.
   // A source member-list entry, when retained, can additionally reject
   // any explicit routine without relying on mutable field pointer identity.
-  if (!pod_predicates_safe(type) ||
-      symbol_for(type) == nullptr || !is_pod_class(type) ||
-      !is_trivial_class(type) || type_has_nontrivial_destructor(type)) {
-    return false;
+  // When EDG freed the frontend-only tag symbol, prove the same narrow shape
+  // from the live type supplement, member scope and fields instead.
+  if (semantic_symbol_live) {
+    if (!pod_predicates_safe(type) || !is_pod_class(type) ||
+        !is_trivial_class(type) || type_has_nontrivial_destructor(type)) {
+      return false;
+    }
+  } else {
+    std::unordered_set<const void *> active;
+    if (!live_plain_cpp_record(type, active)) return false;
   }
 #if MAINTAIN_CLASS_MEMBER_LIST
   if (!edg_bridge::acyclic_next_list(extra->member_declarations)) return false;
@@ -609,33 +776,9 @@ static bool plain_cpp_record(a_type_ptr type) {
         entry->entity.kind != iek_routine) return false;
   }
 #endif
-  if (!edg_bridge::acyclic_next_list(extra->assoc_scope->routines)) return false;
-  for (a_routine_ptr method = extra->assoc_scope->routines;
-       method != nullptr; method = method->next) {
-    if (method->is_virtual) return false;
-    switch (method->special_kind) {
-      case sfk_constructor:
-        if (special_member_is_user_provided(method) ||
-            (!method->is_trivial_default_constructor &&
-             !method->is_trivial_copy_function)) return false;
-        break;
-      case sfk_destructor:
-        if (special_member_is_user_provided(method) ||
-            !method->is_trivial_destructor) return false;
-        break;
-      case sfk_operator:
-        if (special_member_is_user_provided(method) ||
-            !method->is_trivial_copy_function) return false;
-        break;
-      case sfk_none:
-        // No virtual dispatch or special object lifetime is introduced by
-        // an ordinary nonvirtual member's own declaration. Its body and
-        // this argument remain subject to the compiler's separate P1 gate.
-        break;
-      default:
-        return false; // Conversion/literal operators, etc.
-    }
-  }
+  const auto routine_flags = live_class_routines.find(type);
+  if (routine_flags != live_class_routines.end() &&
+      !routine_flags->second.plain_allowed) return false;
   return true;
 }
 
@@ -653,18 +796,33 @@ static bool bounded_cpp_scalar_lifetime(a_type_ptr type) {
       (type->size != 4 && type->size != 8) ||
       type->alignment != type->size) return false;
   const auto *extra = type->variant.class_struct_union.extra_info;
-  if (extra == nullptr || extra->assoc_scope == nullptr ||
+  if (extra == nullptr || !symbol_in_live_region(extra) ||
+      extra->assoc_scope == nullptr ||
+      !symbol_in_live_region(extra->assoc_scope) ||
+      extra->base_classes != nullptr ||
       extra->direct_base_classes != nullptr ||
       extra->has_field_initializer || extra->is_lambda_closure_class ||
       type->variant.class_struct_union.any_virtual_functions ||
       type->variant.class_struct_union.any_virtual_base_classes ||
-      extra->assoc_scope->variables != nullptr ||
-      !type_has_nontrivial_destructor(type)) return false;
+      extra->assoc_scope->variables != nullptr) return false;
+  a_symbol_ptr sym = symbol_for(type);
+  const bool semantic_symbol_live =
+      sym != nullptr && symbol_in_live_region(sym) &&
+      sym->kind == sk_class_or_struct_tag &&
+      sym->variant.class_struct_union.type == type;
+  const auto routine_flags = live_class_routines.find(type);
+  const bool has_nontrivial_destructor = semantic_symbol_live ?
+      type_has_nontrivial_destructor(type) != FALSE :
+      (routine_flags != live_class_routines.end() &&
+       routine_flags->second.has_nontrivial_destructor);
+  if (!has_nontrivial_destructor) return false;
   // One ordinary native 32/64-bit integer at byte offset zero; no
   // bitfields, subobjects or hidden object layout can be inferred from it.
   a_field_ptr field = type->variant.class_struct_union.field_list;
-  if (field == nullptr || field->next != nullptr ||
-      field->type == nullptr || field->type->kind != tk_integer ||
+  if (field == nullptr || !symbol_in_live_region(field) ||
+      field->next != nullptr ||
+      field->type == nullptr || !symbol_in_live_region(field->type) ||
+      field->type->kind != tk_integer ||
       field->type->size != type->size ||
       field->type->alignment != type->alignment ||
       field->offset != 0 || field->offset_bit_remainder != 0 ||
@@ -721,13 +879,7 @@ static bool emit_type_prefix(a_type_ptr type,uint32_t id)
     // Skip the C++ predicates at the call site as well as inside their
     // implementations; still emit explicit zero certificates so the wire
     // snapshot preserves complete and countable record metadata.
-    const bool cxx_mode = !C_mode();
-    const unsigned record_proof = !cxx_mode ? 0u :
-        (plain_cpp_record(type) ? 1u :
-         (tagless_cpp_storage_only(type) ? 2u : 0u));
-    emit_record(63, {num(id), num(record_proof)});
-    emit_record(65, {num(id), num(cxx_mode &&
-        bounded_cpp_scalar_lifetime(type) ? 1 : 0)});
+    pending_class_proofs.push_back({id, type});
   }
   // Native EDG object layout, never reconstructed from field order.
   // An alignment of zero is not a usable layout.
@@ -1037,6 +1189,7 @@ static uint32_t emit_type(a_type_ptr root,unsigned /*depth*/)
     }
     const auto id=static_cast<uint32_t>(type_ids.size()+1);
     type_ids.emplace(next,id);
+    live_type_by_id.emplace(id, next);
     unsigned relation=0;
     auto related=native_related_type(next,relation);
     stack.push_back({next,id,phase::related,related,relation,
@@ -4389,6 +4542,7 @@ static void collect_scope_contents(a_scope_ptr scope,const std::string &prefix)
           emitted_member_edges.insert(r).second) {
         const uint32_t owner_type = emit_type(owning_class, 0);
         if (owner_type != 0) {
+          record_live_class_routine(r, owning_class);
           emit_record(21, {num(owner_type), num(routine_symbol)});
         }
       }
@@ -5029,6 +5183,10 @@ static void collect_scope(a_scope_ptr root,const std::string &root_prefix)
 void back_end(void)
 {
   if (current_callback == nullptr) return;
+  invalidate_live_region_cache();
+  live_class_routines.clear();
+  live_type_by_id.clear();
+  pending_class_proofs.clear();
 #if IL_SHOULD_BE_WRITTEN_TO_FILE
   // Keep the same in-memory/serialized-IL contract as EDG c_gen_be.c.
   primary_source_file_name = nullptr;
@@ -5149,9 +5307,29 @@ void back_end(void)
     }
     if (owner != 0) {
       emitted_member_edges.insert(candidate.routine);
+      const auto owner_type = live_type_by_id.find(owner);
+      if (owner_type != live_type_by_id.end()) {
+        a_routine_ptr routine = static_cast<a_routine_ptr>(
+            const_cast<void *>(candidate.routine));
+        record_live_class_routine(routine, owner_type->second);
+      }
       emit_record(21, {num(owner), num(candidate.symbol)});
     }
   }
+  // Class tag symbols and their supplements live in EDG's freed FRONT_END
+  // region, while type/supplement/scope/field storage and hoisted member
+  // routines remain live. Emit the class proofs after the routine summary
+  // has been resolved so the live fallback sees every class member.
+  for (const PendingClassProof &proof : pending_class_proofs) {
+    const bool cxx_mode = !C_mode();
+    const unsigned record_proof = !cxx_mode ? 0u :
+        (plain_cpp_record(proof.type) ? 1u :
+         (tagless_cpp_storage_only(proof.type) ? 2u : 0u));
+    emit_record(63, {num(proof.id), num(record_proof)});
+    emit_record(65, {num(proof.id), num(cxx_mode &&
+        bounded_cpp_scalar_lifetime(proof.type) ? 1 : 0)});
+  }
+  pending_class_proofs.clear();
 }
 } // namespace edg
 
