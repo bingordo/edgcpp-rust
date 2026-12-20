@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstring>
 #include <limits>
+#include <algorithm>
 #include <string>
 #include <cxxabi.h>
 #include <cstdlib>
@@ -359,6 +360,37 @@ static uint32_t emit_symbol(const void *ptr, unsigned kind,
 // these before invoking any EDG lifetime or POD introspection, rather than
 // treating an unsupported template as ordinary/POD or dereferencing a
 // missing supplement in the compiler's foreign-language bridge.
+// EDG frees function-scope memory regions before the back_end snapshot, but
+// a retained file-scope type can still reference a tag symbol allocated in
+// such a region (e.g. a local class named as a template argument). Dereferencing
+// symbol_for(type) is then a use-after-free (ASan: heap-use-after-free in this
+// gate, regressions/gh-191). Test liveness by pointer range against the live
+// blocks in mem_region_table instead of dereferencing the symbol; a symbol in
+// no live block fails closed (no POD/trivial certificate).
+static bool symbol_in_live_region(a_symbol_ptr sym) {
+  static thread_local std::vector<std::pair<const char *, const char *>> ranges;
+  static thread_local a_memory_region_number cached_regions = 0;
+  if (ranges.empty() || cached_regions != size_of_mem_region_table) {
+    ranges.clear();
+    for (a_memory_region_number i = 0; i < size_of_mem_region_table; ++i) {
+      for (a_mem_block_header_ptr hdr = mem_region_table[i]; hdr != nullptr;
+           hdr = hdr->next) {
+        ranges.emplace_back(hdr->start_of_block, hdr->after_end_of_block);
+      }
+    }
+    std::sort(ranges.begin(), ranges.end());
+    cached_regions = size_of_mem_region_table;
+  }
+  const char *p = reinterpret_cast<const char *>(sym);
+  auto it = std::upper_bound(
+      ranges.begin(), ranges.end(), p,
+      [](const char *value,
+         const std::pair<const char *, const char *> &range) {
+        return value < range.first;
+      });
+  return it != ranges.begin() && p < std::prev(it)->second;
+}
+
 static bool supported_concrete_class_proof_root(a_type_ptr type) {
   // C records do not have EDG C++ class symbols/supplements, even when
   // they use tk_struct; never inspect them through the C++ witness API.
@@ -376,7 +408,8 @@ static bool supported_concrete_class_proof_root(a_type_ptr type) {
       // supplement was readable.
       type->variant.class_struct_union.is_template_class) return false;
   a_symbol_ptr sym = symbol_for(type);
-  if (sym == nullptr || sym->kind != sk_class_or_struct_tag) return false;
+  if (sym == nullptr || !symbol_in_live_region(sym) ||
+      sym->kind != sk_class_or_struct_tag) return false;
   // A class tag symbol whose variant.type does not point back at this
   // exact type has no initialized class supplement (predeclared and
   // elaborated tag symbols exposed by system headers during the output
