@@ -366,10 +366,43 @@ static bool supported_concrete_class_proof_root(a_type_ptr type) {
   if (type == nullptr ||
       (type->kind != tk_class && type->kind != tk_struct) ||
       type->incomplete ||
-      type->variant.class_struct_union.is_nonreal_class) return false;
+      type->variant.class_struct_union.is_nonreal_class ||
+      // Reject template class types from the type flags alone, before
+      // touching the class symbol supplement: instantiations and
+      // prototype symbols exposed by GNU library headers at output
+      // time can carry an uninitialized supplement pointer, and the
+      // supplement->class_template test below would dereference it.
+      // Such types were already rejected by that test when the
+      // supplement was readable.
+      type->variant.class_struct_union.is_template_class) return false;
   a_symbol_ptr sym = symbol_for(type);
   if (sym == nullptr || sym->kind != sk_class_or_struct_tag) return false;
+  // A class tag symbol whose variant.type does not point back at this
+  // exact type has no initialized class supplement (predeclared and
+  // elaborated tag symbols exposed by system headers during the output
+  // snapshot). Dereferencing class_symbol_supp(sym) on such a symbol
+  // reads a garbage supplement pointer and crashes the bridge. Fail
+  // closed before touching the supplement. Pointer comparison only:
+  // never dereference the back-pointer value, which may be garbage.
+  if (sym->variant.class_struct_union.type != type) return false;
   const auto *supplement = class_symbol_supp(sym);
+  // EDG's alloc_symbol() allocates the class symbol supplement with the
+  // very next pool allocation (set_symbol_kind()), so a supplement made
+  // by that path sits immediately after the symbol struct. Symbols
+  // reached at output time through template instantiation/prototype
+  // copying can instead carry an uninitialized extra_info field --
+  // pooled garbage that segfaults on dereference (observed
+  // nondeterministically under ASLR). Only dereference the supplement
+  // when it is at the allocation site EDG's own initializer uses;
+  // anything else fails closed. The static_assert pins the struct size
+  // this adjacency relies on in the pinned EDG build: if a future EDG
+  // build changes it, compilation fails here instead of silently
+  // rejecting every class proof.
+  static_assert(sizeof(a_symbol) == 0x80,
+                "class symbol supplement adjacency assumes sizeof(a_symbol) == 0x80");
+  if (supplement != reinterpret_cast<const a_class_symbol_supplement *>(
+                        reinterpret_cast<const char *>(sym) + sizeof(a_symbol)))
+    return false;
   return supplement != nullptr && supplement->class_template == nullptr;
 }
 
@@ -435,6 +468,82 @@ static bool tagless_cpp_storage_only(a_type_ptr type) {
   return true;
 }
 
+// EDG's is_pod_class()/is_trivial_class() reach
+// routine_is_copy_or_move_assign_operator(), which dereferences
+// parent_class_of(rp) -- the routine's parent-scope assoc_type -- via
+// skip_typerefs(). After IL lowering, a nontrivial user-provided
+// assignment operator can have is_class_member cleared and a NULL
+// assoc_type, so the predicate segfaults instead of returning FALSE
+// (EDG front-end calls happen before lowering, on live parent scopes;
+// the stock C back end never queries POD traits at output time).
+// Only invoke the predicates when every assignment operator EDG would
+// inspect -- on this type and on every immediate class type reachable
+// through initializable fields and direct bases, which is_pod_class()
+// recurses into -- is either skipped by EDG (trivial or deleted copy
+// functions) or has a live parent class type.
+static bool pod_assignment_operators_safe(a_type_ptr type) {
+  a_symbol_ptr sym = symbol_for(type);
+  if (sym == nullptr || sym->kind != sk_class_or_struct_tag ||
+      sym->variant.class_struct_union.type != type) return false;
+  const auto *cssp = class_symbol_supp(sym);
+  // Same supplement-adjacency proof as supported_concrete_class_proof_root:
+  // never dereference a supplement the EDG initializer did not allocate
+  // immediately after this symbol.
+  if (cssp != reinterpret_cast<const a_class_symbol_supplement *>(
+                  reinterpret_cast<const char *>(sym) + sizeof(a_symbol)))
+    return false;
+  a_symbol_ptr aop = cssp->assignment_operator;
+  const bool is_list =
+      aop != nullptr && symbol_is(aop, sk_overloaded_function);
+  if (is_list) aop = aop->variant.overloaded_function.symbols;
+  for (; aop != nullptr; aop = is_list ? aop->next : nullptr) {
+    a_symbol_ptr fund = fundamental_symbol_of(aop);
+    if (fund == nullptr) return false;
+    if (symbol_is(fund, sk_function_template)) continue;
+    if (symbol_is(aop, sk_projection) &&
+        aop->variant.projection.fund_sym_is_nonreal_member) continue;
+    if (!symbol_is(fund, sk_member_function)) return false;
+    a_routine_ptr rp = fund->variant.routine.ptr;
+    if (rp == nullptr || rp->type == nullptr) return false;
+    if (rp->is_trivial_copy_function) continue;
+    if (rp->is_deleted && !ms_version_is(<1927)) continue;
+    if (rp->source_corresp.parent_scope == nullptr ||
+        rp->source_corresp.parent_scope->variant.assoc_type == nullptr)
+      return false;
+  }
+  return true;
+}
+
+static bool pod_predicates_safe(a_type_ptr root) {
+  std::unordered_set<a_type_ptr> visited;
+  std::vector<a_type_ptr> work;
+  work.push_back(root);
+  while (!work.empty()) {
+    a_type_ptr tp = work.back();
+    work.pop_back();
+    if (tp == nullptr) continue;
+    tp = skip_typerefs(skip_array_types(tp));
+    if (tp == nullptr || !is_immediate_class_type(tp)) continue;
+    if (!visited.insert(tp).second) continue;
+    if (!supported_concrete_class_proof_root(tp)) return false;
+    if (!pod_assignment_operators_safe(tp)) return false;
+    // Mirror is_pod_class()'s field and direct-base recursion exactly.
+    a_field_ptr fp = tp->variant.class_struct_union.field_list;
+    fp = next_proper_initializable_field(fp);
+    for (; fp != nullptr; fp = next_proper_initializable_field(fp->next)) {
+      work.push_back(fp->type);
+    }
+    const auto *extra = tp->variant.class_struct_union.extra_info;
+    if (extra != nullptr) {
+      for (a_base_class_ptr bcp = extra->base_classes; bcp != nullptr;
+           bcp = bcp->next) {
+        if (bcp->direct) work.push_back(bcp->type);
+      }
+    }
+  }
+  return true;
+}
+
 static bool plain_cpp_record(a_type_ptr type) {
   // This calls EDG C++ semantic predicates (POD/trivial/destructor).
   // An ordinary C struct may have a tag but no valid C++ class supplement;
@@ -454,7 +563,8 @@ static bool plain_cpp_record(a_type_ptr type) {
   // destructor or initializer. This survives constructor inlining.
   // A source member-list entry, when retained, can additionally reject
   // any explicit routine without relying on mutable field pointer identity.
-  if (symbol_for(type) == nullptr || !is_pod_class(type) ||
+  if (!pod_predicates_safe(type) ||
+      symbol_for(type) == nullptr || !is_pod_class(type) ||
       !is_trivial_class(type) || type_has_nontrivial_destructor(type)) {
     return false;
   }
