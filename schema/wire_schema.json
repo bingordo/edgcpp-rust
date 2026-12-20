@@ -61,7 +61,11 @@
     "RECORD_NATIVE_EH_ACTION_TARGET": 118,
     "RECORD_NATIVE_FILE_INIT_IDENTITY": 119,
     "RECORD_LITERAL_IDENTITY": 120,
-    "RECORD_NATIVE_EH_THROW": 123
+    "RECORD_NATIVE_EH_THROW": 123,
+    "RECORD_NATIVE_EXTENDED_FLOAT_TYPE": 124,
+    "RECORD_LONG_DOUBLE_CONSTANT": 125,
+    "RECORD_LONG_DOUBLE_INITIALIZER": 126,
+    "RECORD_LONG_DOUBLE_GLOBAL_INITIALIZER": 127
   },
   "record_arities": {
     "1": 1,
@@ -186,7 +190,11 @@
     "120": 6,
     "121": 10,
     "122": 11,
-    "123": 8
+    "123": 8,
+    "124": 2,
+    "125": 6,
+    "126": 6,
+    "127": 4
   },
   "record_field_tags": {
     "1": [
@@ -1015,6 +1023,32 @@
       "ABSENT|UNSIGNED",
       "ABSENT|UNSIGNED",
       "ABSENT|UNSIGNED"
+    ],
+    "124": [
+      "UNSIGNED",
+      "UNSIGNED"
+    ],
+    "125": [
+      "TEXT",
+      "TEXT",
+      "TEXT",
+      "UNSIGNED",
+      "UNSIGNED",
+      "UNSIGNED"
+    ],
+    "126": [
+      "TEXT",
+      "TEXT",
+      "UNSIGNED",
+      "UNSIGNED",
+      "UNSIGNED",
+      "UNSIGNED"
+    ],
+    "127": [
+      "UNSIGNED",
+      "UNSIGNED",
+      "UNSIGNED",
+      "UNSIGNED"
     ]
   }
 }
