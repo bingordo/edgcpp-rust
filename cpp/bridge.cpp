@@ -5076,6 +5076,13 @@ extern "C" unsigned edgcpp_codegen_kind(unsigned category, unsigned value)
     // qualifier/access and absence of class/base adjustment. This record
     // does not license dropping a general lvalue cast.
     if (value == static_cast<unsigned>(eok_lvalue_adjust)) return 57;
+    // C varargs operators retain their original EDG operands and result
+    // type; va_arg's result type is the expression node type, not an operand.
+    if (value == static_cast<unsigned>(eok_va_start)) return 58;
+    if (value == static_cast<unsigned>(eok_va_arg)) return 59;
+    if (value == static_cast<unsigned>(eok_va_end)) return 60;
+    if (value == static_cast<unsigned>(eok_va_copy)) return 61;
+    if (value == static_cast<unsigned>(eok_va_start_single_operand)) return 62;
     if (value == static_cast<unsigned>(eok_address_of)) return 43;
     if (value == static_cast<unsigned>(eok_indirect)) return 44;
     if (value == static_cast<unsigned>(eok_subscript)) return 45;
