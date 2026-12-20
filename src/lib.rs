@@ -40,16 +40,19 @@ type Callback = unsafe extern "C" fn(*mut c_void, u32, *const WireField, usize, 
 const MAX_SLICE_BYTES: usize = isize::MAX as usize;
 
 impl WireField {
-    fn string(self) -> Option<String> {
+    // Borrowed receivers: WireField crosses the C ABI with tail padding
+    // that the C++ initializer_list backing store does not initialize, so
+    // taking self by value would copy (and read) uninitialized padding.
+    fn string(&self) -> Option<String> {
         if self.tag != wire_tags::TEXT || self.data.is_null() ||
             self.length > MAX_SLICE_BYTES { return None; }
         std::str::from_utf8(unsafe { std::slice::from_raw_parts(self.data, self.length) })
             .ok().map(str::to_owned)
     }
-    fn unsigned(self) -> Option<u64> { (self.tag == wire_tags::UNSIGNED).then_some(self.value) }
-    fn u32(self) -> Option<u32> { self.unsigned().and_then(|n| n.try_into().ok()) }
-    fn signed(self) -> Option<i64> { (self.tag == wire_tags::SIGNED).then_some(self.value as i64) }
-    fn present(self) -> bool { self.tag != wire_tags::ABSENT }
+    fn unsigned(&self) -> Option<u64> { (self.tag == wire_tags::UNSIGNED).then_some(self.value) }
+    fn u32(&self) -> Option<u32> { self.unsigned().and_then(|n| n.try_into().ok()) }
+    fn signed(&self) -> Option<i64> { (self.tag == wire_tags::SIGNED).then_some(self.value as i64) }
+    fn present(&self) -> bool { self.tag != wire_tags::ABSENT }
 }
 
 extern "C" {
