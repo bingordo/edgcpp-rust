@@ -37,11 +37,14 @@ struct edgcpp_field { const char *data; size_t length; uint64_t value; uint32_t 
 static_assert(sizeof(edgcpp_field) == 32, "Unexpected native wire-field layout");
 static_assert(alignof(edgcpp_field) == 8, "Unexpected native wire-field alignment");
 typedef void (*edgcpp_il_callback)(void *, uint32_t, const edgcpp_field *, size_t, uint32_t);
+typedef void (*edgcpp_dependency_callback)(void *, const char *, size_t, uint32_t);
 }
 
 namespace {
 thread_local edgcpp_il_callback current_callback = nullptr;
 thread_local void *current_user_data = nullptr;
+thread_local edgcpp_dependency_callback current_dependency_callback = nullptr;
+thread_local void *current_dependency_data = nullptr;
 thread_local std::unordered_map<const void *, uint32_t> type_ids;
 thread_local std::unordered_map<const void *, uint32_t> symbol_ids;
 // Original EDG constant pointer identity, used only as an in-memory lookup
@@ -5180,6 +5183,19 @@ static void collect_scope(a_scope_ptr root,const std::string &root_prefix)
   }
 }
 
+// Report the source inclusion tree only for callers requesting dependencies.
+// The native tree distinguishes actual files from #line display aliases.
+static void report_dependencies(a_source_file_ptr file, bool system_parent) {
+  for (; file != nullptr; file = file->next) {
+    const bool system = system_parent || file->from_system_include_dir;
+    if (file->full_name != nullptr) {
+      current_dependency_callback(current_dependency_data, file->full_name,
+                                  std::strlen(file->full_name), system ? 1u : 0u);
+    }
+    report_dependencies(file->first_child_file, system);
+  }
+}
+
 void back_end(void)
 {
   if (current_callback == nullptr) return;
@@ -5210,6 +5226,9 @@ void back_end(void)
   // EDG's actual chosen language dialect, not a filename, flag heuristic
   // or the presence of an already-mangled C++ symbol.
   emit_record(64, {num(C_mode() ? 0 : 1)});
+  if (current_dependency_callback != nullptr) {
+    report_dependencies(il_header.primary_source_file, false);
+  }
   // Snapshot data while EDG owns the IL. Names are copied by Rust callback.
   collect_scope(il_header.primary_scope, "");
 
@@ -5402,6 +5421,20 @@ extern "C" int edgcpp_compile(int argc, char **argv,
   pending_static_locals.clear();
   pending_named_statics.clear();
   return status;
+}
+
+// A separate optional channel keeps the established IL wire protocol unchanged.
+extern "C" int edgcpp_compile_with_dependencies(
+    int argc, char **argv, edgcpp_il_callback callback, void *user_data,
+    edgcpp_dependency_callback deps, void *deps_data) {
+  if (deps == nullptr || current_callback != nullptr ||
+      current_dependency_callback != nullptr) return -1;
+  current_dependency_callback = deps;
+  current_dependency_data = deps_data;
+  int result = edgcpp_compile(argc, argv, callback, user_data);
+  current_dependency_callback = nullptr;
+  current_dependency_data = nullptr;
+  return result;
 }
 
 /* Stable semantic discriminants for the optional Rust reference backend.

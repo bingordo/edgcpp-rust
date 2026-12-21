@@ -59,6 +59,12 @@ extern "C" {
         callback: Option<Callback>,
         context: *mut c_void,
     ) -> c_int;
+    fn edgcpp_compile_with_dependencies(
+        argc: c_int, argv: *mut *mut c_char, callback: Option<Callback>,
+        context: *mut c_void,
+        dependencies: unsafe extern "C" fn(*mut c_void, *const c_char, usize, u32),
+        dependency_context: *mut c_void,
+    ) -> c_int;
 }
 
 /// A copied IL entity. It remains valid after the native compiler cleans up.
@@ -5664,6 +5670,62 @@ pub fn compile<S: AsRef<str>>(args: &[S]) -> Result<Compilation, Error> {
 /// This is NOT a code-generation admission API; callers must reject or
 /// explicitly implement every detached block before executing the IL.
 pub fn compile_structural<S: AsRef<str>>(args:&[S])->Result<Compilation,Error> {
+    invoke(args, None, false)
+}
+
+/// An actual input file observed by EDG, not a #line alias.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dependency {
+    pub path: String,
+    pub system: bool,
+}
+
+#[derive(Default)]
+struct Dependencies {
+    files: Vec<Dependency>,
+    invalid: bool,
+}
+
+unsafe extern "C" fn collect_dependency(context: *mut c_void, path: *const c_char,
+                                         len: usize, system: u32) {
+    let state = &mut *(context as *mut Dependencies);
+    if state.invalid { return; }
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if path.is_null() || len == 0 || len > isize::MAX as usize || system > 1 {
+            return false;
+        }
+        let bytes = std::slice::from_raw_parts(path.cast::<u8>(), len);
+        let Ok(path) = std::str::from_utf8(bytes) else { return false; };
+        state.files.push(Dependency { path: path.to_owned(), system: system != 0 });
+        true
+    }));
+    state.invalid = !matches!(result, Ok(true));
+}
+
+/// Compile once and return the actual include tree alongside the checked IL.
+pub fn compile_with_dependencies<S: AsRef<str>>(args: &[S])
+    -> Result<(Compilation, Vec<Dependency>), Error> {
+    let mut deps = Dependencies::default();
+    let result = invoke(args, Some(&mut deps), false)?;
+    if deps.invalid || (result.status == 0 && deps.files.is_empty())
+        || !result.il.native_supplemental_block_nodes.is_empty() {
+        return Err(Error::MalformedCallback);
+    }
+    Ok((result, deps.files))
+}
+
+/// Execute EDG's standalone preprocessing mode, without accepting unchecked IL.
+/// Arguments include argv[0], the explicit -E option, and EDG input/output options.
+/// Successful preprocessing never enters the native backend.
+pub fn preprocess<S: AsRef<str>>(args: &[S]) -> Result<i32, Error> {
+    if !args.iter().any(|a| matches!(a.as_ref(), "-E" | "--preprocess")) {
+        return Err(Error::MalformedCallback);
+    }
+    Ok(invoke(args, None, true)?.status)
+}
+
+fn invoke<S: AsRef<str>>(args: &[S], dependencies: Option<&mut Dependencies>,
+                         preprocessing_only: bool) -> Result<Compilation, Error> {
     let _lock = COMPILER_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     if args.is_empty() { return Err(Error::EmptyArguments); }
     if args.len() > c_int::MAX as usize {
@@ -5677,8 +5739,13 @@ pub fn compile_structural<S: AsRef<str>>(args:&[S])->Result<Compilation,Error> {
     argv.push(std::ptr::null_mut());
     let mut collector = Collector::default();
     let code = unsafe {
-        edgcpp_compile(cstrings.len() as c_int, argv.as_mut_ptr(),
-                       Some(collect), &mut collector as *mut Collector as *mut c_void)
+        let context = &mut collector as *mut Collector as *mut c_void;
+        if let Some(deps) = dependencies {
+            edgcpp_compile_with_dependencies(cstrings.len() as c_int, argv.as_mut_ptr(),
+                Some(collect), context, collect_dependency, deps as *mut Dependencies as *mut c_void)
+        } else {
+            edgcpp_compile(cstrings.len() as c_int, argv.as_mut_ptr(), Some(collect), context)
+        }
     };
     if collector.panicked { return Err(Error::CallbackPanicked); }
     if collector.malformed { return Err(Error::MalformedCallback); }
@@ -5688,7 +5755,13 @@ pub fn compile_structural<S: AsRef<str>>(args:&[S])->Result<Compilation,Error> {
     // Failed compilations may provide partial diagnostic snapshots; on
     // success, require every native-mandatory provenance record.
     if code == 0 {
-        validate_complete_native_snapshot(&collector.il)?;
+        if preprocessing_only {
+            if collector.il.cpp_language.is_some() {
+                return Err(Error::MalformedCallback);
+            }
+        } else {
+            validate_complete_native_snapshot(&collector.il)?;
+        }
     }
     Ok(Compilation { status: code, il: collector.il })
 }
