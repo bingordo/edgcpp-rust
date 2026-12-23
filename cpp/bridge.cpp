@@ -90,10 +90,23 @@ namespace edg {
 // Wire tags and selected record IDs share schema/wire_schema.json with Rust.
 // Deliberately invalid RECORD_INCOMPLETE_SNAPSHOT (kind 0) is reserved.
 #include "wire_schema_generated.inc"
-static edgcpp_field txt(const std::string &s) { return {s.data(), s.size(), 0, WIRE_TEXT}; }
-static edgcpp_field num(uint64_t n) { return {nullptr, 0, n, WIRE_UNSIGNED}; }
-static edgcpp_field signed_num(int64_t n) { return {nullptr, 0, static_cast<uint64_t>(n), WIRE_SIGNED}; }
-static edgcpp_field absent() { return {nullptr, 0, 0, WIRE_ABSENT}; }
+static edgcpp_field make_field(const char *data, std::size_t length,
+                              uint64_t value, uint32_t tag)
+{
+  // Aggregate initialization leaves tail padding uninitialized; the Rust
+  // callback receives fields by value, so zero the whole wire struct.
+  edgcpp_field field;
+  std::memset(&field, 0, sizeof(field));
+  field.data = data;
+  field.length = length;
+  field.value = value;
+  field.tag = tag;
+  return field;
+}
+static edgcpp_field txt(const std::string &s) { return make_field(s.data(), s.size(), 0, WIRE_TEXT); }
+static edgcpp_field num(uint64_t n) { return make_field(nullptr, 0, n, WIRE_UNSIGNED); }
+static edgcpp_field signed_num(int64_t n) { return make_field(nullptr, 0, static_cast<uint64_t>(n), WIRE_SIGNED); }
+static edgcpp_field absent() { return make_field(nullptr, 0, 0, WIRE_ABSENT); }
 static void emit_record(uint32_t kind, std::initializer_list<edgcpp_field> fields, uint32_t aux = 0)
 {
   // The embeddable C ABI may be called directly by clients other than the
@@ -624,7 +637,9 @@ static bool tagless_cpp_storage_only(a_type_ptr type) {
   // lambda, template, or generated subobject-class mechanics.
   const auto *extra=type->variant.class_struct_union.extra_info;
   if (extra != nullptr) {
+    if (!symbol_in_live_region(extra)) return false;
     if (extra->assoc_scope == nullptr ||
+        !symbol_in_live_region(extra->assoc_scope) ||
         extra->assoc_scope->routines != nullptr ||
         extra->assoc_scope->variables != nullptr ||
         extra->base_classes != nullptr ||
@@ -1187,6 +1202,7 @@ static uint32_t emit_type(a_type_ptr root,unsigned /*depth*/)
   std::vector<frame> stack;
   auto discover = [&](a_type_ptr next) {
     if (next==nullptr || type_ids.find(next)!=type_ids.end()) return true;
+    if (!symbol_in_live_region(next)) return true;
     if (type_ids.size()>=std::numeric_limits<uint32_t>::max()) {
       report_incomplete_snapshot();return false;
     }
@@ -4914,9 +4930,15 @@ static void collect_scope_contents(a_scope_ptr scope,const std::string &prefix)
         // cross-region enclosing_routine pointer on hoisted statics.
         pending_named_statics.push_back({v, name});
       }
+      // EDG only ever writes v->uninitialized=TRUE (decl_inits.c) and never
+      // initializes it to FALSE, so reading it is uninitialized-memory UB.
+      // Derive the same fail-closed meaning from reliably-set fields.
+      const unsigned uninitialized =
+          (!v->has_explicit_initializer && v->init_kind == initk_none &&
+           v->storage_class != sc_extern) ? 1u : 0u;
       emit_record(14, {num(symbol_id), num(v->init_kind),
                        num(v->has_explicit_initializer ? 1 : 0),
-                       num(v->uninitialized ? 1 : 0)});
+                       num(uninitialized)});
       // In the optional legacy patch-startup mode EDG records its root
       // as a *routine address* in its compiler-generated "__link" static
       // aggregate. Preserve the exact native function pointer, rather than
