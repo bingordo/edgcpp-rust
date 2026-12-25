@@ -67,6 +67,96 @@ fn tls_and_static_local_fp_storage_runtime_isolation() {
 }
 
 #[test]
+fn fp_address_taking_and_compound_updates_runtime_isolation() {
+    check_fixture("m14_fp_address_compound");
+}
+
+#[test]
+fn unsupported_fp_address_and_compound_storage_fails_closed() {
+    for name in [
+        "m14_fp_address_compound_bad_volatile.c",
+        "m14_fp_address_compound_bad_alias.c",
+        "m14_fp_address_compound_bad_offset.c",
+        "m14_fp_address_compound_bad_uninit.c",
+    ] {
+        let source = fixture(name);
+        let compiled = compile(&["edgcpfe", "--c11", &source])
+            .expect("EDG bridge accepts unsupported FP memory fixture source");
+        assert_eq!(compiled.status, 0, "EDG compilation status for {name}");
+        let error = emit_edg_object(&compiled.il)
+            .expect_err("unsupported FP address/compound storage must reject");
+        assert!(!format!("{error:?}").is_empty(), "missing diagnostic for {name}");
+    }
+
+    let guard_source = fixture("m14_fp_guard_static_local.cpp");
+    let guarded = compile(&["edgcpfe", "--c++17", &guard_source])
+        .expect("EDG bridge accepts parseable C++ guarded static fixture");
+    assert_eq!(guarded.status, 0, "EDG compilation status for guarded static fixture");
+    assert!(emit_edg_object(&guarded.il).is_err(),
+        "C++ guard-based static-local initialization must fail closed");
+}
+
+#[test]
+fn fp_address_and_compound_metadata_mutations_fail_closed() {
+    let source = fixture("m14_fp_address_compound.c");
+    let base = compile(&["edgcpfe", "--c11", &source])
+        .expect("EDG bridge accepts supported FP address/compound fixture");
+    assert_eq!(base.status, 0);
+    assert!(!base.il.constant_addresses.is_empty(),
+        "fixture must exercise native constant address proofs");
+    assert!(!base.il.static_local_owners.is_empty(),
+        "fixture must exercise static-local ownership");
+
+    let mut missing_address = base.il.clone();
+    missing_address.constant_addresses.clear();
+    let error = emit_edg_object(&missing_address)
+        .expect_err("missing native address proof must fail closed");
+    assert!(format!("{error:?}").contains("constant address"),
+        "unexpected diagnostic: {error:?}");
+
+    let mut ambiguous_address = base.il.clone();
+    let duplicates = ambiguous_address.constant_addresses.clone();
+    ambiguous_address.constant_addresses.extend(duplicates);
+    let error = emit_edg_object(&ambiguous_address)
+        .expect_err("ambiguous native address proof must fail closed");
+    assert!(format!("{error:?}").contains("ambiguous"),
+        "unexpected diagnostic: {error:?}");
+
+    let mut offset_address = base.il.clone();
+    for address in &mut offset_address.constant_addresses {
+        address.byte_offset = 8;
+    }
+    let error = emit_edg_object(&offset_address)
+        .expect_err("nonzero address offset must fail closed");
+    assert!(format!("{error:?}").contains("byte offset"),
+        "unexpected diagnostic: {error:?}");
+
+    let mut no_owner = base.il.clone();
+    no_owner.static_local_owners.clear();
+    let error = emit_edg_object(&no_owner)
+        .expect_err("function-local static without owner must fail closed");
+    assert!(format!("{error:?}").contains("static"),
+        "unexpected diagnostic: {error:?}");
+
+    let mut duplicate_owner = base.il.clone();
+    let owner = duplicate_owner.static_local_owners[0].clone();
+    duplicate_owner.static_local_owners.push(owner);
+    assert!(emit_edg_object(&duplicate_owner).is_err(),
+        "ambiguous function-local static owner must fail closed");
+
+    let mut guarded = base.il.clone();
+    let attribute = guarded.statement_attributes.iter_mut()
+        .find(|attribute| attribute.function == "m14_fp_ac_addr_read" &&
+                          attribute.statement_path == "0.block.1")
+        .expect("fixture statement attribute");
+    attribute.initialization_guard = true;
+    let error = emit_edg_object(&guarded)
+        .expect_err("guard-flagged static initialization must fail closed");
+    assert!(format!("{error:?}").contains("guarded dynamic static-local initialization"),
+        "unexpected diagnostic: {error:?}");
+}
+
+#[test]
 fn unsupported_static_local_storage_fails_before_object_emission() {
     let source = fixture("m14_tls_static_locals_bad_aggregate.c");
     let compiled = compile(&["edgcpfe", "--c11", &source])
