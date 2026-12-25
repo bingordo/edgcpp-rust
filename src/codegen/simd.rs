@@ -687,6 +687,7 @@ struct GlobalInfo {
     ty: SimdType,
     linkage: Linkage,
     initializer: Option<Vec<u8>>,
+    literal_relocations: Vec<(usize,u32,i64)>,
     bytes: u32,
     alignment: u32,
 }
@@ -761,9 +762,21 @@ fn valid_c_name(name: &str) -> bool {
         bytes[1..].iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
 }
 
-fn collect_globals(il: &Il, ts: &TypeSystem<'_>)
-    -> Result<HashMap<crate::SymbolId, GlobalInfo>, CodegenError>
+fn collect_globals(
+    il: &Il, ts: &TypeSystem<'_>, literals: &super::CheckedStaticLiterals<'_>,
+) -> Result<HashMap<crate::SymbolId, GlobalInfo>, CodegenError>
 {
+    if !il.global_aggregate_relocations.is_empty() {
+        return Err(reject("global aggregate pointer relocations unsupported"));
+    }
+    if !il.global_routine_relocations.is_empty() {
+        return Err(reject("global routine initializer relocation unsupported"));
+    }
+    for relocation in &il.global_literal_relocations {
+        if !il.global_variables.iter().any(|variable| variable.symbol == relocation.symbol) {
+            return Err(reject("literal relocation owner is not a native global"));
+        }
+    }
     let mut names = HashMap::new();
     for sym in &il.symbols {
         if sym.kind == 2 {
@@ -866,11 +879,25 @@ fn collect_globals(il: &Il, ts: &TypeSystem<'_>)
         } else {
             None
         };
-        if il.global_aggregate_relocations.iter().any(|r| r.symbol == symbol) {
-            return Err(reject("global aggregate pointer relocations unsupported"));
+        let mut literal_relocations=Vec::new();
+        if let Some(records)=literals.relocations.get(&symbol) {
+            if !images.contains_key(&symbol) || !meta.explicit_initializer ||
+                matches!(&ty,
+                    SimdType::Int(_)|SimdType::Float(_)|SimdType::Pointer(_)) {
+                return Err(reject(
+                    "literal relocation requires explicit aggregate global image"));
+            }
+            literal_relocations.reserve(records.len());
+            for relocation in records {
+                let offset=usize::try_from(relocation.offset)
+                    .map_err(|_|reject("literal relocation offset out of range"))?;
+                literal_relocations.push((offset,relocation.literal_id,relocation.addend));
+            }
+            super::validate_pointer_relocation_ranges(
+                &mut literal_relocations,bytes as usize,|relocation|relocation.0)?;
         }
         result.insert(symbol, GlobalInfo {
-            symbol, name, ty, linkage, initializer, bytes, alignment,
+            symbol, name, ty, linkage, initializer, literal_relocations, bytes, alignment,
         });
     }
     Ok(result)
@@ -935,7 +962,8 @@ fn emit_module(il: &Il, ts: &TypeSystem<'_>, graph: &Graph)
     -> Result<Vec<u8>, CodegenError>
 {
     let variants = collect_statement_variants(il);
-    let globals = collect_globals(il, ts)?;
+    let literals = super::checked_static_literals(il)?;
+    let globals = collect_globals(il, ts, &literals)?;
     let calls = collect_calls(il, ts, graph)?;
     let mut flags = settings::builder();
     flags.set("opt_level", "speed")
@@ -948,6 +976,30 @@ fn emit_module(il: &Il, ts: &TypeSystem<'_>, graph: &Graph)
         cranelift_module::default_libcall_names())
         .map_err(|e| CodegenError::Backend(e.to_string()))?;
     let mut module = ObjectModule::new(builder);
+
+    // Immutable EDG string-literal objects own exact source bytes in
+    // read-only data; aggregate pointer slots reference them by identity.
+    let mut used_literals=Vec::new();
+    for global in globals.values() {
+        for &(_,literal_id,_) in &global.literal_relocations {
+            used_literals.push(literal_id);
+        }
+    }
+    used_literals.sort_unstable();
+    used_literals.dedup();
+    let mut literal_ids=HashMap::new();
+    for literal_id in used_literals {
+        let literal=literals.objects.get(&literal_id)
+            .ok_or_else(|| reject("missing checked static literal object"))?;
+        let id=module.declare_anonymous_data(false,false)
+            .map_err(|e| CodegenError::Backend(e.to_string()))?;
+        let mut data=cranelift_module::DataDescription::new();
+        data.set_align(1);
+        data.define(literal.bytes.clone().into_boxed_slice());
+        module.define_data(id,&data)
+            .map_err(|e| CodegenError::Backend(e.to_string()))?;
+        literal_ids.insert(literal_id,id);
+    }
 
     // Declare globals before functions so data symbols are available.
     let mut global_ids = HashMap::new();
@@ -968,6 +1020,15 @@ fn emit_module(il: &Il, ts: &TypeSystem<'_>, graph: &Graph)
             data.define(bytes.clone().into_boxed_slice());
         } else {
             data.define_zeroinit(g.bytes as usize);
+        }
+        for &(offset,literal_id,addend) in &g.literal_relocations {
+            if offset>u32::MAX as usize {
+                return Err(reject("aggregate relocation offset exceeds ELF bound"));
+            }
+            let target_id=*literal_ids.get(&literal_id)
+                .ok_or_else(|| reject("literal relocation target not declared"))?;
+            let global=module.declare_data_in_data(target_id,&mut data);
+            data.write_data_addr(offset as u32,global,addend);
         }
         module.define_data(id, &data)
             .map_err(|e| CodegenError::Backend(e.to_string()))?;

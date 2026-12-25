@@ -1,6 +1,6 @@
-/* A global aggregate image with a string-literal pointer has an exact
- * native literal relocation that this CFG does not materialize. Emitting the
- * zero image slot would be wrong, so it must fail closed.
+/* A global aggregate image with a bounded string-literal pointer has an
+ * exact native literal relocation that the CFG materializes with its exact
+ * byte image and addend.
  */
 struct FpGlobalStr { char *p; float f; };
 

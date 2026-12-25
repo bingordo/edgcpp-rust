@@ -138,11 +138,17 @@ fn fp_aggregate_string_literal_pointer_remains_fail_closed() {
 }
 
 #[test]
-fn fp_aggregate_global_string_literal_remains_fail_closed() {
-    fp_fail_closed(
-        "m8_fp_aggregate_bad_global_string_pointer.c",
-        "unsupported literal/routine initializer relocation",
-    );
+fn fp_aggregate_global_string_literal_lowers() {
+    let source = fixture("m8_fp_aggregate_bad_global_string_pointer.c");
+    let args = vec![
+        "edgcpfe".to_owned(), "--c11".to_owned(),
+        source.to_string_lossy().into_owned(),
+    ];
+    let compiled = compile(&args).expect("EDG bridge snapshot");
+    assert_eq!(compiled.status, 0, "EDG parses {source:?}");
+    let object = emit_edg_object(&compiled.il)
+        .expect("bounded global string literal relocation must lower");
+    assert_eq!(&object[..4], b"\x7fELF");
 }
 
 #[test]

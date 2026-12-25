@@ -2759,9 +2759,16 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
             let Some(&index)=seen.aggregate_image_indices.get(&owner) else {return;};
             let image=&output.global_aggregate_initializers[index];
             let Ok(start)=usize::try_from(offset) else {return;};
-            if symbol==0 || literal_id==0 ||
-                output.global_literal_objects.get((literal_id-1) as usize)
-                    .is_none_or(|v|v.id!=literal_id) ||
+            let Some(literal_index)=literal_id
+                .checked_sub(1)
+                .and_then(|value|usize::try_from(value).ok()) else {return;};
+            let Some(literal)=output.global_literal_objects
+                .get(literal_index)
+                .filter(|value|value.id==literal_id) else {return;};
+            let Ok(literal_len)=u64::try_from(literal.bytes.len()) else {return;};
+            let Ok(addend_offset)=u64::try_from(addend) else {return;};
+            if symbol==0 ||
+                addend_offset>literal_len ||
                 offset%8!=0 ||
                 start.checked_add(8).is_none_or(|end|end>image.bytes.len()) ||
                 image.bytes[start..start+8].iter().any(|&b|b!=0) ||
@@ -10387,6 +10394,29 @@ mod bootstrap_literal_global_wire_tests {
                 send(&mut state,103,&literal);
             }
             assert!(state.malformed && !state.panicked);
+        }
+    }
+    #[test]
+    fn source_literal_addend_must_stay_within_exact_extent() {
+        for addend in [0i64, 1, 2] {
+            let mut state=Collector::default();
+            global_image(&mut state,7,&[0;16]);
+            send(&mut state,102,&[number(1),number(44),text(b"6100")]);
+            send(&mut state,103,&[
+                number(7),number(0),number(1),signed(addend)]);
+            assert!(!state.malformed && !state.panicked,
+                "literal offset {addend} is within the two-byte extent");
+            assert_eq!(state.il.global_literal_relocations.len(),1);
+            assert_eq!(state.il.global_literal_relocations[0].addend,addend);
+        }
+        for addend in [-1i64, 3, i64::MAX] {
+            let mut state=Collector::default();
+            global_image(&mut state,7,&[0;16]);
+            send(&mut state,102,&[number(1),number(44),text(b"6100")]);
+            send(&mut state,103,&[
+                number(7),number(0),number(1),signed(addend)]);
+            assert!(state.malformed && !state.panicked,
+                "literal offset {addend} must not exceed the source extent");
         }
     }
 }
