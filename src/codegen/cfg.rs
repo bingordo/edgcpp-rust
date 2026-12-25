@@ -3696,6 +3696,249 @@ fn lowered_vla_slot(arg:&Expr) -> Option<usize> {
         _ => None,
     }
 }
+/// A byte offset relative to the dummy null base inside a retained
+/// `__builtin_offsetof` selection. Field and constant-element offsets stay
+/// exact and compile-time; a runtime array subscript lowers its evaluated
+/// index expression exactly once, in source selection order.
+struct OffsetValue {
+    constant: i64,
+    dynamic: Option<Expr>,
+}
+impl OffsetValue {
+    fn zero() -> Self { Self { constant: 0, dynamic: None } }
+    fn add_constant(&mut self, delta: i64) {
+        self.constant = self.constant.wrapping_add(delta);
+    }
+    fn add_term(&mut self, term: Expr) {
+        self.dynamic = Some(match self.dynamic.take() {
+            None => term,
+            Some(previous) => Expr::Add(Box::new(previous), Box::new(term)),
+        });
+    }
+    fn into_expr(self) -> Expr {
+        match (self.dynamic, self.constant) {
+            (None, constant) => Expr::Constant(constant),
+            (Some(dynamic), 0) => dynamic,
+            (Some(dynamic), constant) => Expr::Add(
+                Box::new(dynamic), Box::new(Expr::Constant(constant))),
+        }
+    }
+}
+
+fn offsetof_pointer_element_type(
+    il: &Il, ty: crate::TypeId,
+) -> Result<crate::TypeId, CodegenError> {
+    let ty = canonical_abi_type(il, ty)?;
+    let def = il.types.iter().find(|t| t.id == ty)
+        .ok_or_else(|| invalid("offsetof pointer type missing definition"))?;
+    if semantic(4, def.kind) != 5 || def.related_role != Some(1) {
+        return Err(invalid("offsetof selection requires a pointer type"));
+    }
+    let element = def.related
+        .ok_or_else(|| invalid("offsetof pointer type lacks pointee target"))?;
+    canonical_abi_type(il, element)
+}
+
+fn offsetof_field<'a>(
+    il: &'a Il, owner: crate::TypeId, member: ExpressionId, graph: &Graph,
+) -> Result<(&'a crate::RecordField, i64), CodegenError> {
+    let node = graph.expression(member)
+        .ok_or_else(|| invalid("offsetof field designator missing"))?;
+    if semantic(2, node.data.kind) != 5 || !node.operands.is_empty() {
+        return Err(invalid("offsetof selector requires an EDG field designator"));
+    }
+    let symbol = node.data.symbol_id
+        .ok_or_else(|| invalid("offsetof field designator lacks symbol"))?;
+    let owner = canonical_abi_type(il, owner)?;
+    let fields = checked_record_fields(il, owner)?;
+    let field = fields.into_iter().find(|field| field.symbol == symbol)
+        .ok_or_else(|| invalid("offsetof field is not in the selected record"))?;
+    if field.name.is_empty() {
+        return Err(invalid("offsetof cannot select an unnamed field"));
+    }
+    if field.bit_width != 0 || field.bit_offset != 0 {
+        return Err(invalid("offsetof cannot select a bitfield"));
+    }
+    let offset = i64::try_from(field.byte_offset)
+        .map_err(|_| invalid("offsetof field offset exceeds signed 64-bit"))?;
+    Ok((field, offset))
+}
+
+fn offsetof_lvalue(
+    graph: &Graph, id: ExpressionId, root: crate::TypeId, il: &Il,
+    params: &SymbolSlots<crate::SymbolId>,
+    locals: &SymbolSlots<&crate::LocalVariable>,
+    catalog: &LoweringCatalog<'_>,
+) -> Result<(OffsetValue, crate::TypeId), CodegenError> {
+    let node = graph.expression(id)
+        .ok_or_else(|| invalid("missing offsetof selector lvalue"))?;
+    let result_ty = canonical_abi_type(il, expression_type_id(graph, id)?)?;
+    if semantic(2, node.data.kind) != 3 {
+        return Err(invalid("offsetof selector must be a field/subscript lvalue"));
+    }
+    let op = node.data.operator.map(|op| semantic(3, op)).unwrap_or(0);
+    match op {
+        11 | 57 if node.operands.len() == 1 => {
+            let (value, ty) = offsetof_lvalue(
+                graph, node.operands[0], root, il, params, locals, catalog)?;
+            if canonical_abi_type(il, ty)? != result_ty {
+                return Err(invalid("offsetof lvalue adjustment changes its type"));
+            }
+            Ok((value, ty))
+        }
+        44 if node.operands.len() == 1 => {
+            let (value, ty) = offsetof_pointer(
+                graph, node.operands[0], root, il, params, locals, catalog)?;
+            if canonical_abi_type(il, ty)? != result_ty {
+                return Err(invalid("offsetof indirection disagrees with its selection type"));
+            }
+            Ok((value, ty))
+        }
+        52 if node.operands.len() == 2 => {
+            let (mut value, base_ty) = offsetof_lvalue(
+                graph, node.operands[0], root, il, params, locals, catalog)?;
+            let (field, delta) = offsetof_field(il, base_ty, node.operands[1], graph)?;
+            if canonical_abi_type(il, field.ty)? != result_ty {
+                return Err(invalid("offsetof field selection disagrees with record layout"));
+            }
+            value.add_constant(delta);
+            Ok((value, field.ty))
+        }
+        53 if node.operands.len() == 2 => {
+            let (mut value, base_ty) = offsetof_pointer(
+                graph, node.operands[0], root, il, params, locals, catalog)?;
+            let (field, delta) = offsetof_field(il, base_ty, node.operands[1], graph)?;
+            if canonical_abi_type(il, field.ty)? != result_ty {
+                return Err(invalid("offsetof field selection disagrees with record layout"));
+            }
+            value.add_constant(delta);
+            Ok((value, field.ty))
+        }
+        45 if node.operands.len() == 2 => {
+            let (mut value, element_ty) = offsetof_pointer(
+                graph, node.operands[0], root, il, params, locals, catalog)?;
+            if canonical_abi_type(il, element_ty)? != result_ty {
+                return Err(invalid("offsetof subscript disagrees with its element type"));
+            }
+            let stride = i64::try_from(byte_size(il, element_ty)?)
+                .map_err(|_| invalid("offsetof element stride exceeds signed 64-bit"))?;
+            let index = node.operands[1];
+            let index_node = graph.expression(index)
+                .ok_or_else(|| invalid("offsetof subscript index missing"))?;
+            let index_ty = canonical_abi_type(il, expression_type_id(graph, index)?)?;
+            if !il.types.iter().any(|def| def.id == index_ty &&
+                    semantic(4, def.kind) == 1) {
+                return Err(invalid("offsetof subscript index is not an integer"));
+            }
+            let _ = catalog.integer_expression(il, graph, index)?;
+            if semantic(2, index_node.data.kind) == 1 &&
+                index_node.operands.is_empty() && index_node.data.operator.is_none() {
+                if let Some(raw) = index_node.data.constant_integer {
+                    value.add_constant(raw.wrapping_mul(stride));
+                    return Ok((value, element_ty));
+                }
+            }
+            let index_expr = lower_c_expression(graph, index, params, locals, il, catalog)?;
+            let term = if stride == 1 { index_expr } else {
+                Expr::Mul(Box::new(index_expr), Box::new(Expr::Constant(stride)))
+            };
+            value.add_term(term);
+            Ok((value, element_ty))
+        }
+        _ => Err(invalid("unsupported offsetof selector lvalue")),
+    }
+}
+
+fn offsetof_pointer(
+    graph: &Graph, id: ExpressionId, root: crate::TypeId, il: &Il,
+    params: &SymbolSlots<crate::SymbolId>,
+    locals: &SymbolSlots<&crate::LocalVariable>,
+    catalog: &LoweringCatalog<'_>,
+) -> Result<(OffsetValue, crate::TypeId), CodegenError> {
+    let node = graph.expression(id)
+        .ok_or_else(|| invalid("missing offsetof pointer expression"))?;
+    let result_ty = canonical_abi_type(il, expression_type_id(graph, id)?)?;
+    if semantic(2, node.data.kind) == 1 {
+        if !node.operands.is_empty() || node.data.operator.is_some() ||
+            node.data.constant_integer != Some(0) {
+            return Err(invalid("offsetof base requires a null pointer constant"));
+        }
+        let pointee = offsetof_pointer_element_type(il, result_ty)?;
+        if pointee != canonical_abi_type(il, root)? {
+            return Err(invalid("offsetof dummy base pointer disagrees with type operand"));
+        }
+        return Ok((OffsetValue::zero(), pointee));
+    }
+    if semantic(2, node.data.kind) != 3 {
+        return Err(invalid("offsetof selection requires a pointer or lvalue"));
+    }
+    let op = node.data.operator.map(|op| semantic(3, op)).unwrap_or(0);
+    match op {
+        11 | 57 if node.operands.len() == 1 => {
+            let (value, ty) = offsetof_pointer(
+                graph, node.operands[0], root, il, params, locals, catalog)?;
+            if canonical_abi_type(il, ty)? != result_ty {
+                return Err(invalid("offsetof pointer adjustment type disagrees"));
+            }
+            Ok((value, ty))
+        }
+        46 if node.operands.len() == 1 => {
+            let (value, array_ty) = offsetof_lvalue(
+                graph, node.operands[0], root, il, params, locals, catalog)?;
+            let array_ty = canonical_abi_type(il, array_ty)?;
+            let def = il.types.iter().find(|t| t.id == array_ty)
+                .ok_or_else(|| invalid("offsetof array type missing definition"))?;
+            if semantic(4, def.kind) != 6 || def.related_role != Some(2) {
+                return Err(invalid("offsetof array-to-pointer requires an array lvalue"));
+            }
+            let element = canonical_abi_type(il, def.related
+                .ok_or_else(|| invalid("offsetof array lacks element type"))?)?;
+            let pointee = offsetof_pointer_element_type(il, result_ty)?;
+            if pointee != element {
+                return Err(invalid("offsetof array-to-pointer target disagrees"));
+            }
+            Ok((value, element))
+        }
+        _ => Err(invalid("unsupported offsetof pointer expression")),
+    }
+}
+
+fn lower_offsetof_expression(
+    graph: &Graph, id: ExpressionId,
+    params: &SymbolSlots<crate::SymbolId>,
+    locals: &SymbolSlots<&crate::LocalVariable>,
+    il: &Il, catalog: &LoweringCatalog<'_>,
+) -> Result<Expr, CodegenError> {
+    let node = graph.expression(id)
+        .ok_or_else(|| invalid("missing retained offsetof expression"))?;
+    if node.operands.len() != 2 {
+        return Err(invalid("retained offsetof requires exactly two operands"));
+    }
+    let type_operand = node.operands[0];
+    let type_node = graph.expression(type_operand)
+        .ok_or_else(|| invalid("retained offsetof type operand missing"))?;
+    if semantic(2, type_node.data.kind) != 10 || !type_node.operands.is_empty() {
+        return Err(invalid("retained offsetof first operand must be a type operand"));
+    }
+    let variant = required_expression_variant(catalog, type_node)?;
+    let crate::NativeExpressionPayload::TypeOperand(Some(base)) = &variant.payload else {
+        return Err(invalid("retained offsetof type operand lacks a native type"));
+    };
+    let base = canonical_abi_type(il, *base)?;
+    let def = il.types.iter().find(|t| t.id == base)
+        .ok_or_else(|| invalid("retained offsetof base type missing definition"))?;
+    if !matches!(semantic(4, def.kind), 7 | 9) {
+        return Err(invalid("retained offsetof base is not a struct or union"));
+    }
+    let output = catalog.integer_expression(il, graph, id)?;
+    if output.bits != 64 || output.is_bool {
+        return Err(invalid("retained offsetof result is not a 64-bit integer"));
+    }
+    let (offset, _) = offsetof_lvalue(
+        graph, node.operands[1], base, il, params, locals, catalog)?;
+    Ok(offset.into_expr())
+}
+
 fn lower_c_expression(
     graph: &Graph, id: ExpressionId, params:&SymbolSlots<crate::SymbolId>,
     locals:&SymbolSlots<&crate::LocalVariable>, il: &Il, catalog: &LoweringCatalog<'_>
@@ -3928,7 +4171,8 @@ fn lower_c_expression(
                     let _=catalog.canonical(il,expression_type_id(graph,operand)?)?;
                     lower_address(graph,operand,params,locals,il,catalog)?
                 }
-                2 => return Err(invalid("retained __builtin_offsetof requires general member lowering")),
+                2 => return Ok(wrap(lower_offsetof_expression(
+                    graph,id,params,locals,il,catalog)?)),
                 _ => return Err(invalid(format!("unsupported native builtin operation {raw}"))),
             }
         }
@@ -8838,6 +9082,10 @@ mod audit_retained_expression_tests {
         (0..256).find(|&k|semantic(12,k)==semantic_id)
             .expect("native builtin-operation kind")
     }
+    fn raw_op(semantic_id:u32)->u32 {
+        (0..4096).find(|&k|semantic(3,k)==semantic_id)
+            .expect("native operator kind")
+    }
     fn base_il()->Il {
         let mut il=Il::default();
         let integer=raw_type(1);
@@ -8885,6 +9133,123 @@ mod audit_retained_expression_tests {
             },
             path:"0".into(),expression_kind:kind,payload,
         });
+    }
+    fn variant_at(il:&mut Il,path:&str,kind:u32,
+                  payload:crate::NativeExpressionPayload) {
+        il.native_expression_variants.push(crate::NativeExpressionVariant{
+            owner:crate::NativeExpressionOwner::Statement{
+                function:"f".into(),statement_path:"s".into(),
+            },
+            path:path.into(),expression_kind:kind,payload,
+        });
+    }
+    fn expr_node(path:&str,kind:u32,ty:crate::TypeId,operator:Option<u32>,
+                 constant:Option<i64>,symbol:Option<crate::SymbolId>,
+                 operands:Vec<usize>) -> ExpressionNode {
+        let parent=if path=="0" {None} else {
+            Some(path.rsplit_once('.').map(|(parent,_)|parent.to_string())
+                .unwrap_or_default())
+        };
+        ExpressionNode {
+            data:crate::Expression {
+                function:"f".into(),statement_path:"s".into(),path:path.into(),
+                parent:parent.clone(),kind,operator,type_kind:None,reference:None,
+                type_size:None,type_alignment:None,constant_kind:None,
+                constant_integer:constant,related_type_role:None,
+                related_type_kind:None,type_id:Some(ty),symbol_id:symbol,
+            },
+            parent:None,
+            operands:operands.into_iter().map(ExpressionId).collect(),
+            statement:crate::graph::StatementId(0),
+        }
+    }
+    fn lower_offsetof_nodes(il:&Il,nodes:Vec<ExpressionNode>,
+                            params:SymbolSlots<crate::SymbolId>)
+        -> Result<Expr,CodegenError> {
+        let mut graph=Graph::default();
+        graph.expressions=nodes;
+        let calls=HashMap::new();
+        let catalog=LoweringCatalog::new(il,&calls);
+        let locals=SymbolSlots::new(Vec::<&crate::LocalVariable>::new(),|v|v.symbol);
+        lower_c_expression(&graph,ExpressionId(0),&params,&locals,il,&catalog)
+    }
+    fn offsetof_il()->Il {
+        let mut il=base_il();
+        let record=crate::TypeId(20);
+        let array=crate::TypeId(21);
+        let rec_ptr=crate::TypeId(22);
+        let elem_ptr=crate::TypeId(23);
+        il.types.extend([
+            crate::TypeDef{id:record,kind:raw_type(7),related_role:None,related:None},
+            crate::TypeDef{id:array,kind:raw_type(6),related_role:Some(2),
+                related:Some(crate::TypeId(2))},
+            crate::TypeDef{id:rec_ptr,kind:raw_type(5),related_role:Some(1),
+                related:Some(record)},
+            crate::TypeDef{id:elem_ptr,kind:raw_type(5),related_role:Some(1),
+                related:Some(crate::TypeId(2))},
+        ]);
+        il.type_object_sizes.extend([
+            crate::TypeObjectSize{owner:record,bytes:20,alignment:4},
+            crate::TypeObjectSize{owner:array,bytes:16,alignment:4},
+            crate::TypeObjectSize{owner:rec_ptr,bytes:8,alignment:8},
+            crate::TypeObjectSize{owner:elem_ptr,bytes:8,alignment:8},
+        ]);
+        il.array_bounds.push(crate::ArrayBound{array, elements:4});
+        il.record_fields.extend([
+            crate::RecordField{owner:record,position:0,ty:crate::TypeId(2),
+                symbol:crate::SymbolId(100),name:"x".into(),
+                byte_offset:0,bit_offset:0,bit_width:0},
+            crate::RecordField{owner:record,position:1,ty:array,
+                symbol:crate::SymbolId(101),name:"arr".into(),
+                byte_offset:4,bit_offset:0,bit_width:0},
+        ]);
+        il
+    }
+    fn no_params()->SymbolSlots<crate::SymbolId> {
+        SymbolSlots::new(Vec::<crate::SymbolId>::new(),|s|*s)
+    }
+    fn offsetof_variants(il:&mut Il,root_kind:u32,type_kind:u32,
+                         base:Option<crate::TypeId>)->(u32,u32) {
+        let root=raw_expr(11);
+        let type_operand=type_kind;
+        variant_at(il,"0",root,
+            crate::NativeExpressionPayload::BuiltinOperation(root_kind));
+        variant_at(il,"0.0",type_operand,
+            crate::NativeExpressionPayload::TypeOperand(base));
+        (root,type_operand)
+    }
+    fn static_field_nodes()->Vec<ExpressionNode> {
+        vec![
+            expr_node("0",raw_expr(11),crate::TypeId(1),None,None,None,vec![1,2]),
+            expr_node("0.0",raw_expr(10),crate::TypeId(1),None,None,None,vec![]),
+            expr_node("0.1",raw_expr(3),crate::TypeId(21),Some(raw_op(52)),
+                None,None,vec![3,4]),
+            expr_node("0.1.0",raw_expr(3),crate::TypeId(20),Some(raw_op(44)),
+                None,None,vec![5]),
+            expr_node("0.1.1",raw_expr(5),crate::TypeId(21),None,None,
+                Some(crate::SymbolId(101)),vec![]),
+            expr_node("0.1.0.0",raw_expr(1),crate::TypeId(22),None,Some(0),
+                None,vec![]),
+        ]
+    }
+    fn subscript_nodes(index:ExpressionNode)->Vec<ExpressionNode> {
+        vec![
+            expr_node("0",raw_expr(11),crate::TypeId(1),None,None,None,vec![1,2]),
+            expr_node("0.0",raw_expr(10),crate::TypeId(1),None,None,None,vec![]),
+            expr_node("0.1",raw_expr(3),crate::TypeId(2),Some(raw_op(45)),
+                None,None,vec![3,4]),
+            expr_node("0.1.0",raw_expr(3),crate::TypeId(23),Some(raw_op(46)),
+                None,None,vec![5]),
+            index,
+            expr_node("0.1.0.0",raw_expr(3),crate::TypeId(21),Some(raw_op(52)),
+                None,None,vec![6,7]),
+            expr_node("0.1.0.0.0",raw_expr(3),crate::TypeId(20),
+                Some(raw_op(44)),None,None,vec![8]),
+            expr_node("0.1.0.0.1",raw_expr(5),crate::TypeId(21),None,None,
+                Some(crate::SymbolId(101)),vec![]),
+            expr_node("0.1.0.0.0.0",raw_expr(1),crate::TypeId(22),None,
+                Some(0),None,vec![]),
+        ]
     }
     fn lower_one(il:Il, mut root:ExpressionNode,
                  children:Vec<ExpressionNode>) -> Result<Expr,CodegenError> {
@@ -9204,6 +9569,120 @@ mod audit_retained_expression_tests {
         });
         assert!(cfg_local_type(&cleanup,&cleanup.local_variables[0]).is_err());
     }
+
+    #[test]
+    fn retained_offsetof_lowers_exact_field_and_subscript_offsets() {
+        let record=crate::TypeId(20);
+        let mut il=offsetof_il();
+        offsetof_variants(&mut il, raw_builtin(2), raw_expr(10), Some(record));
+        let value=lower_offsetof_nodes(&il,static_field_nodes(),no_params()).unwrap();
+        assert_eq!(constant_value(&value),Some(4));
+
+        let index=expr_node("0.1.1",raw_expr(1),crate::TypeId(2),
+            None,Some(2),None,vec![]);
+        let value=lower_offsetof_nodes(&il,subscript_nodes(index),no_params()).unwrap();
+        assert_eq!(constant_value(&value),Some(12));
+
+        let mut dynamic=il.clone();
+        dynamic.function_parameters.push(crate::FunctionParameter{
+            routine:crate::SymbolId(1),position:Some(0),
+            symbol:crate::SymbolId(42),ty:crate::TypeId(2),
+            implicit_this:false,compiler_generated:false,
+        });
+        let index=expr_node("0.1.1",raw_expr(2),crate::TypeId(2),
+            None,None,Some(crate::SymbolId(42)),vec![]);
+        let params=SymbolSlots::new(vec![crate::SymbolId(42)],|s|*s);
+        let value=lower_offsetof_nodes(&dynamic,subscript_nodes(index),params).unwrap();
+        assert_eq!(value,Expr::Normalize(
+            CAbiInt{bits:64,signed:false,is_bool:false},
+            Box::new(Expr::Add(
+                Box::new(Expr::Mul(
+                    Box::new(Expr::Normalize(
+                        CAbiInt{bits:32,signed:true,is_bool:false},
+                        Box::new(Expr::Local(0)),
+                    )),
+                    Box::new(Expr::Constant(4)),
+                )),
+                Box::new(Expr::Constant(4)),
+            )),
+        ));
+    }
+
+    #[test]
+    fn retained_offsetof_rejects_malformed_metadata_and_operands() {
+        let record=crate::TypeId(20);
+        let build_variants=|| {
+            let mut il=offsetof_il();
+            offsetof_variants(&mut il, raw_builtin(2), raw_expr(10), Some(record));
+            il
+        };
+        let mut il=build_variants();
+        let mut nodes=static_field_nodes();
+        nodes[0].operands.pop();
+        assert!(lower_offsetof_nodes(&il,nodes,no_params()).is_err());
+
+        il=build_variants();
+        il.native_expression_variants.retain(|variant|
+            variant.path!="0.0");
+        assert!(lower_offsetof_nodes(&il,static_field_nodes(),no_params()).is_err());
+
+        il=build_variants();
+        il.native_expression_variants.iter_mut()
+            .find(|variant| variant.path=="0.0").unwrap().payload=
+            crate::NativeExpressionPayload::TypeOperand(None);
+        assert!(lower_offsetof_nodes(&il,static_field_nodes(),no_params()).is_err());
+
+        il=offsetof_il();
+        offsetof_variants(&mut il, raw_builtin(2), raw_expr(10), Some(crate::TypeId(2)));
+        assert!(lower_offsetof_nodes(&il,static_field_nodes(),no_params()).is_err());
+
+        il=offsetof_il();
+        offsetof_variants(&mut il, raw_builtin(0), raw_expr(10), Some(record));
+        assert!(lower_offsetof_nodes(&il,static_field_nodes(),no_params()).is_err());
+
+        il=build_variants();
+        nodes=static_field_nodes();
+        nodes[5].data.constant_integer=Some(8);
+        assert!(lower_offsetof_nodes(&il,nodes,no_params()).is_err());
+
+        il=build_variants();
+        nodes=static_field_nodes();
+        nodes[5].data.type_id=Some(crate::TypeId(4));
+        assert!(lower_offsetof_nodes(&il,nodes,no_params()).is_err());
+
+        il=build_variants();
+        nodes=static_field_nodes();
+        nodes[5]=expr_node("0.1.0.0",raw_expr(2),crate::TypeId(22),
+            None,None,Some(crate::SymbolId(42)),vec![]);
+        assert!(lower_offsetof_nodes(&il,nodes,no_params()).is_err());
+
+        il=build_variants();
+        nodes=static_field_nodes();
+        nodes[4].data.symbol_id=Some(crate::SymbolId(999));
+        assert!(lower_offsetof_nodes(&il,nodes,no_params()).is_err());
+
+        il=build_variants();
+        il.record_fields[1].ty=crate::TypeId(2);
+        il.record_fields[1].bit_width=1;
+        assert!(lower_offsetof_nodes(&il,static_field_nodes(),no_params()).is_err());
+
+        il=build_variants();
+        nodes=static_field_nodes();
+        nodes[2]=expr_node("0.1",raw_expr(2),crate::TypeId(2),None,None,
+            Some(crate::SymbolId(42)),vec![]);
+        assert!(lower_offsetof_nodes(&il,nodes,no_params()).is_err());
+
+        il=build_variants();
+        let bad_index=expr_node("0.1.1",raw_expr(1),crate::TypeId(4),
+            None,Some(0),None,vec![]);
+        assert!(lower_offsetof_nodes(&il,subscript_nodes(bad_index),no_params()).is_err());
+
+        il=offsetof_il();
+        offsetof_variants(&mut il, raw_builtin(2), raw_expr(10), Some(record));
+        let mut nodes=static_field_nodes();
+        nodes[2].operands.push(ExpressionId(4));
+        assert!(lower_offsetof_nodes(&il,nodes,no_params()).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -9410,6 +9889,67 @@ int main(void){
         let object=crate::codegen::emit_edg_object(&result.il)
             .expect("source-owned supplemental initializer must lower");
         assert_eq!(&object[..4],b"\x7fELF");
+        let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gcc_execution_oracle_covers_lowered_offsetof_forms() {
+        let dir=std::env::temp_dir().join(format!(
+            "edg-offsetof-oracle-{}-{:?}",
+            std::process::id(),std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source=dir.join("offsetof.c");
+        std::fs::write(&source,r#"
+struct OfArr { long x; long arr[4]; };
+struct OfInner { int a; int b; };
+struct OfOuter { char pad; struct OfInner in; };
+long of_static(void) { return (long)__builtin_offsetof(struct OfArr, arr); }
+long of_index(int i) { return (long)__builtin_offsetof(struct OfArr, arr[i]); }
+long of_nested(void) { return (long)__builtin_offsetof(struct OfOuter, in.b); }
+"#).unwrap();
+        let driver=dir.join("driver.c");
+        std::fs::write(&driver,r#"
+#include <stdio.h>
+extern long of_static(void);
+extern long of_index(int);
+extern long of_nested(void);
+int main(void) {
+    printf("static=%ld\n", of_static());
+    for (int i = 0; i < 4; i++) printf("index[%d]=%ld\n", i, of_index(i));
+    printf("nested=%ld\n", of_nested());
+    return 0;
+}
+"#).unwrap();
+        let compiled=crate::compile(&[
+            "edgcpfe","--gcc","--c11","--no_strict_gnu",
+            "--gnu_version","150300",source.to_str().unwrap(),
+        ]).expect("EDG snapshot for offsetof");
+        assert_eq!(compiled.status,0);
+        let object=crate::codegen::emit_edg_object(&compiled.il)
+            .expect("offsetof must lower through reference CFG");
+        let object_path=dir.join("offsetof.o");
+        std::fs::write(&object_path,object).unwrap();
+        let gcc_program=dir.join("gcc_offsetof");
+        let edg_program=dir.join("edg_offsetof");
+        let baseline_build=Command::new("gcc")
+            .args(["-std=gnu11","-O2"]).arg(&source).arg(&driver)
+            .arg("-o").arg(&gcc_program).output().unwrap();
+        assert!(baseline_build.status.success(),
+            "GCC baseline build failed: {}",
+            String::from_utf8_lossy(&baseline_build.stderr));
+        let edg_build=Command::new("gcc")
+            .args(["-std=gnu11","-O2"]).arg(&object_path).arg(&driver)
+            .arg("-o").arg(&edg_program).output().unwrap();
+        assert!(edg_build.status.success(),
+            "EDG/GCC link failed: {}",
+            String::from_utf8_lossy(&edg_build.stderr));
+        let baseline=Command::new(&gcc_program).output().unwrap();
+        assert!(baseline.status.success());
+        let generated=Command::new(&edg_program).output().unwrap();
+        assert!(generated.status.success());
+        assert!(!baseline.stdout.is_empty());
+        assert_eq!(baseline.stdout,generated.stdout,
+            "offsetof GCC differential mismatch");
         let _=std::fs::remove_dir_all(&dir);
     }
 }

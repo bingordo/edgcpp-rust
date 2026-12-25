@@ -18,6 +18,11 @@ pub(crate) fn native_expression_kind(kind: u32) -> u32 {
     unsafe { edgcpp_codegen_kind(2, kind) }
 }
 
+/// Normalized native builtin-operation kind for retained source operations.
+pub(crate) fn native_builtin_operation_kind(kind: u32) -> u32 {
+    unsafe { edgcpp_codegen_kind(12, kind) }
+}
+
 /// Expected record-107 family from the actual configured EDG expression enum.
 pub(crate) fn native_expression_variant_family(kind: u32) -> u32 {
     unsafe { edgcpp_codegen_kind(9, kind) }

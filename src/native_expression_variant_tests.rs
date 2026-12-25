@@ -980,3 +980,19 @@ fn retained_empty_statement_has_distinct_stable_kind() {
     assert_eq!(graph::native_statement_kind(255),0,
         "unmapped statement kinds must remain zero");
 }
+
+#[test]
+fn retained_builtin_operation_kinds_include_supported_vector_forms() {
+    let raw:Vec<u32>=(1..=5).map(|semantic_id| {
+        (0..256).find(|&kind| graph::native_builtin_operation_kind(kind)==semantic_id)
+            .unwrap_or_else(|| panic!("missing native builtin semantic id {semantic_id}"))
+    }).collect();
+    let mut unique=raw.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(unique.len(),5);
+    assert_eq!(graph::native_builtin_operation_kind(raw[1]),2,"offsetof");
+    assert_eq!(graph::native_builtin_operation_kind(raw[2]),3,"shuffle");
+    assert_eq!(graph::native_builtin_operation_kind(raw[3]),4,"shufflevector");
+    assert_eq!(graph::native_builtin_operation_kind(raw[4]),5,"convertvector");
+}

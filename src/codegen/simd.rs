@@ -521,6 +521,25 @@ impl<'a> TypeSystem<'a> {
     }
 }
 
+type StatementVariantMap<'a> =
+    HashMap<(&'a str, &'a str, &'a str, u32), Option<&'a crate::NativeExpressionVariant>>;
+
+fn collect_statement_variants(il: &Il) -> StatementVariantMap<'_> {
+    let mut variants = HashMap::with_capacity(il.native_expression_variants.len());
+    for variant in &il.native_expression_variants {
+        if let crate::NativeExpressionOwner::Statement { function, statement_path } =
+            &variant.owner
+        {
+            let key = (function.as_str(), statement_path.as_str(),
+                       variant.path.as_str(), variant.expression_kind);
+            variants.entry(key)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(variant));
+        }
+    }
+    variants
+}
+
 /// Detect whether this translation unit contains source-proven complex or GNU
 /// vector types. Ordinary integer/FP modules continue through the existing
 /// backends unchanged.
@@ -806,6 +825,7 @@ fn collect_calls(il: &Il, ts: &TypeSystem<'_>, graph: &Graph)
 fn emit_module(il: &Il, ts: &TypeSystem<'_>, graph: &Graph)
     -> Result<Vec<u8>, CodegenError>
 {
+    let variants = collect_statement_variants(il);
     let globals = collect_globals(il, ts)?;
     let calls = collect_calls(il, ts, graph)?;
     let mut flags = settings::builder();
@@ -903,15 +923,16 @@ fn emit_module(il: &Il, ts: &TypeSystem<'_>, graph: &Graph)
             .ok_or_else(|| reject("missing routine signature"))?;
         let id = *func_ids.get(*name)
             .ok_or_else(|| reject("missing declared routine"))?;
-        emit_function(il, ts, graph, &mut module, id, name, *routine, sig,
+        emit_function(il, ts, graph, &variants, &mut module, id, name, *routine, sig,
             &globals, &global_ids, &calls, &func_ids)?;
     }
     module.finish().emit().map_err(|e| CodegenError::Backend(e.to_string()))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn emit_function(
-    il: &Il, ts: &TypeSystem<'_>, graph: &Graph,
+fn emit_function<'a>(
+    il: &'a Il, ts: &'a TypeSystem<'a>, graph: &'a Graph,
+    variants: &'a StatementVariantMap<'a>,
     module: &mut ObjectModule, id: cranelift_module::FuncId,
     name: &str, routine: crate::SymbolId, sig: &FunctionSig,
     globals: &HashMap<crate::SymbolId, GlobalInfo>,
@@ -1012,7 +1033,7 @@ fn emit_function(
         }
 
         let mut ctx = FnCtx {
-            il, ts, graph,
+            il, ts, graph, variants,
             locals, params, globals, calls,
             global_values, call_values,
             result: sig.result.clone(),
@@ -1042,6 +1063,7 @@ struct FnCtx<'a> {
     il: &'a Il,
     ts: &'a TypeSystem<'a>,
     graph: &'a Graph,
+    variants: &'a StatementVariantMap<'a>,
     locals: HashMap<crate::SymbolId, LocalSlot>,
     params: HashMap<crate::SymbolId, LocalSlot>,
     globals: &'a HashMap<crate::SymbolId, GlobalInfo>,
@@ -1460,6 +1482,443 @@ fn lvalue_address(ctx: &mut FnCtx<'_>, fb: &mut FunctionBuilder<'_>, id: Express
     }
 }
 
+fn builtin_variant<'a>(
+    variants: &'a StatementVariantMap<'a>,
+    node: &crate::graph::ExpressionNode,
+) -> Result<&'a crate::NativeExpressionVariant, CodegenError> {
+    let key = (node.data.function.as_str(), node.data.statement_path.as_str(),
+               node.data.path.as_str(), node.data.kind);
+    match variants.get(&key) {
+        Some(Some(variant)) => Ok(*variant),
+        Some(None) => Err(reject("duplicate native expression variant metadata")),
+        None => Err(reject(format!(
+            "missing native expression variant metadata at {}:{}:{}",
+            node.data.function, node.data.statement_path, node.data.path))),
+    }
+}
+
+fn builtin_kind<'a>(
+    variants: &'a StatementVariantMap<'a>,
+    node: &crate::graph::ExpressionNode,
+) -> Result<(u32, u32), CodegenError> {
+    let variant = builtin_variant(variants, node)?;
+    let crate::NativeExpressionPayload::BuiltinOperation(raw) = &variant.payload else {
+        return Err(reject("builtin operation has wrong native variant payload"));
+    };
+    Ok((*raw, crate::graph::native_builtin_operation_kind(*raw)))
+}
+
+fn vector_type_of(ts: &TypeSystem<'_>, ty: crate::TypeId) -> Result<VectorType, CodegenError> {
+    match ts.classify(ty)? {
+        SimdType::Vector(v) => Ok(v),
+        _ => Err(reject("builtin operation operand is not a vector type")),
+    }
+}
+
+fn integral_vector_type_of(
+    ts: &TypeSystem<'_>, ty: crate::TypeId,
+) -> Result<VectorType, CodegenError> {
+    let v = vector_type_of(ts, ty)?;
+    if !matches!(v.element, VectorElement::Int(_)) {
+        return Err(reject("vector shuffle mask must have integral elements"));
+    }
+    Ok(v)
+}
+
+fn result_vector_type(
+    ts: &TypeSystem<'_>, node: &crate::graph::ExpressionNode,
+) -> Result<VectorType, CodegenError> {
+    let ty = node.data.type_id
+        .ok_or_else(|| reject("builtin operation lacks result type"))?;
+    vector_type_of(ts, ty)
+}
+
+enum VectorBuiltinPlan {
+    Shuffle2 {
+        source: ExpressionId, mask: ExpressionId,
+        ty: VectorType, mask_ty: VectorType,
+    },
+    Shuffle3 {
+        first: ExpressionId, second: ExpressionId, mask: ExpressionId,
+        ty: VectorType, mask_ty: VectorType,
+    },
+    ShuffleVectorMask {
+        source: ExpressionId, mask: ExpressionId,
+        ty: VectorType, mask_ty: VectorType,
+    },
+    ShuffleVectorIndices {
+        first: ExpressionId, second: ExpressionId,
+        first_ty: VectorType, second_ty: VectorType, result_ty: VectorType,
+        indices: Vec<i64>,
+    },
+    ConvertVector {
+        source: ExpressionId, source_ty: VectorType, result_ty: VectorType,
+    },
+}
+
+fn plan_vector_builtin(
+    ts: &TypeSystem<'_>, graph: &Graph, variants: &StatementVariantMap<'_>,
+    node: &crate::graph::ExpressionNode,
+) -> Result<VectorBuiltinPlan, CodegenError> {
+    let (raw, kind) = builtin_kind(variants, node)?;
+    let operands = &node.operands;
+    match kind {
+        3 => {
+            if !matches!(operands.len(), 2 | 3) {
+                return Err(reject("__builtin_shuffle requires two or three operands"));
+            }
+            let source = operands[0];
+            let ty = vector_type_of(ts, expression_type_id(graph, source)?)?;
+            let result_ty = result_vector_type(ts, node)?;
+            if result_ty != ty {
+                return Err(reject("__builtin_shuffle result type disagrees with source"));
+            }
+            if operands.len() == 2 {
+                let mask = operands[1];
+                let mask_ty = integral_vector_type_of(ts,
+                    expression_type_id(graph, mask)?)?;
+                if mask_ty.lanes != ty.lanes {
+                    return Err(reject("__builtin_shuffle mask lane count disagrees"));
+                }
+                Ok(VectorBuiltinPlan::Shuffle2 { source, mask, ty, mask_ty })
+            } else {
+                let second = operands[1];
+                let second_ty = vector_type_of(ts, expression_type_id(graph, second)?)?;
+                if second_ty != ty {
+                    return Err(reject("__builtin_shuffle source vector types disagree"));
+                }
+                let mask = operands[2];
+                let mask_ty = integral_vector_type_of(ts,
+                    expression_type_id(graph, mask)?)?;
+                if mask_ty.lanes != ty.lanes {
+                    return Err(reject("__builtin_shuffle mask lane count disagrees"));
+                }
+                Ok(VectorBuiltinPlan::Shuffle3 {
+                    first: source, second, mask, ty, mask_ty,
+                })
+            }
+        }
+        4 => {
+            if operands.len() < 2 {
+                return Err(reject("__builtin_shufflevector requires at least two operands"));
+            }
+            let first = operands[0];
+            let first_ty = vector_type_of(ts, expression_type_id(graph, first)?)?;
+            if operands.len() == 2 {
+                let mask = operands[1];
+                let mask_ty = integral_vector_type_of(ts,
+                    expression_type_id(graph, mask)?)?;
+                if mask_ty.lanes != first_ty.lanes {
+                    return Err(reject("__builtin_shufflevector mask lane count disagrees"));
+                }
+                let result_ty = result_vector_type(ts, node)?;
+                if result_ty != first_ty {
+                    return Err(reject("__builtin_shufflevector mask result type disagrees"));
+                }
+                return Ok(VectorBuiltinPlan::ShuffleVectorMask {
+                    source: first, mask, ty: first_ty, mask_ty,
+                });
+            }
+            let second = operands[1];
+            let second_ty = vector_type_of(ts, expression_type_id(graph, second)?)?;
+            if second_ty.element != first_ty.element {
+                return Err(reject("__builtin_shufflevector source element types disagree"));
+            }
+            let result_ty = result_vector_type(ts, node)?;
+            if result_ty.element != first_ty.element {
+                return Err(reject("__builtin_shufflevector result element type disagrees"));
+            }
+            let total_lanes = first_ty.lanes.checked_add(second_ty.lanes)
+                .ok_or_else(|| reject("__builtin_shufflevector lane count overflow"))?;
+            if total_lanes == 0 || total_lanes > 32 {
+                return Err(reject("__builtin_shufflevector source lane count unsupported"));
+            }
+            let indices = &operands[2..];
+            if result_ty.lanes as usize != indices.len() {
+                return Err(reject("__builtin_shufflevector result lane count disagrees"));
+            }
+            let mut parsed = Vec::with_capacity(indices.len());
+            for &index in indices {
+                let index_node = graph.expression(index)
+                    .ok_or_else(|| reject("__builtin_shufflevector index missing"))?;
+                if semantic(2, index_node.data.kind) != 1 ||
+                    !index_node.operands.is_empty() ||
+                    index_node.data.operator.is_some() {
+                    return Err(reject("__builtin_shufflevector index is not an integer constant"));
+                }
+                if !matches!(ts.classify(expression_type_id(graph, index)?)?, SimdType::Int(_)) {
+                    return Err(reject("__builtin_shufflevector index is not an integer constant"));
+                }
+                let value = index_node.data.constant_integer
+                    .ok_or_else(|| reject("__builtin_shufflevector index lacks value"))?;
+                if value < 0 {
+                    return Err(reject("__builtin_shufflevector undef/negative index unsupported"));
+                }
+                if u64::try_from(value).ok().is_none_or(|v| v >= u64::from(total_lanes)) {
+                    return Err(reject("__builtin_shufflevector index out of range"));
+                }
+                parsed.push(value);
+            }
+            Ok(VectorBuiltinPlan::ShuffleVectorIndices {
+                first, second, first_ty, second_ty, result_ty, indices: parsed,
+            })
+        }
+        5 => {
+            if operands.len() != 2 {
+                return Err(reject("__builtin_convertvector requires exactly two operands"));
+            }
+            let source = operands[0];
+            let source_ty = vector_type_of(ts, expression_type_id(graph, source)?)?;
+            let dest = operands[1];
+            let dest_node = graph.expression(dest)
+                .ok_or_else(|| reject("__builtin_convertvector destination missing"))?;
+            if semantic(2, dest_node.data.kind) != 10 || !dest_node.operands.is_empty() {
+                return Err(reject("__builtin_convertvector destination must be a type operand"));
+            }
+            let variant = builtin_variant(variants, dest_node)?;
+            let crate::NativeExpressionPayload::TypeOperand(Some(dest_ty)) = &variant.payload else {
+                return Err(reject("__builtin_convertvector destination lacks a native type"));
+            };
+            let node_ty = node.data.type_id
+                .ok_or_else(|| reject("__builtin_convertvector lacks result type"))?;
+            if ts.canonical(node_ty)? != ts.canonical(*dest_ty)? {
+                return Err(reject("__builtin_convertvector destination disagrees with result"));
+            }
+            let result_ty = vector_type_of(ts, node_ty)?;
+            if result_ty.lanes != source_ty.lanes {
+                return Err(reject("__builtin_convertvector lane count disagrees"));
+            }
+            Ok(VectorBuiltinPlan::ConvertVector { source, source_ty, result_ty })
+        }
+        _ => Err(reject(format!("unsupported native builtin operation {raw}"))),
+    }
+}
+
+fn scalar_zero(fb: &mut FunctionBuilder<'_>, element: VectorElement) -> Value {
+    match element {
+        VectorElement::Int(info) => fb.ins().iconst(int_machine(info.bits), 0),
+        VectorElement::Float(FloatType::F32) => fb.ins().f32const(0.0),
+        VectorElement::Float(FloatType::F64) => fb.ins().f64const(0.0),
+    }
+}
+
+fn extend_lane(fb: &mut FunctionBuilder<'_>, value: Value, info: IntType) -> Value {
+    if info.bits == 64 {
+        value
+    } else if info.signed {
+        fb.ins().sextend(types::I64, value)
+    } else {
+        fb.ins().uextend(types::I64, value)
+    }
+}
+
+fn convert_lane(
+    fb: &mut FunctionBuilder<'_>, raw: Value,
+    from: VectorElement, to: VectorElement,
+) -> Result<Value, CodegenError> {
+    match (from, to) {
+        (VectorElement::Int(source), VectorElement::Int(dest)) => {
+            let wide = extend_lane(fb, raw, source);
+            let normalized = normalize_int(fb, wide, dest);
+            Ok(if dest.bits == 64 { normalized } else {
+                fb.ins().ireduce(int_machine(dest.bits), normalized)
+            })
+        }
+        (VectorElement::Float(_), VectorElement::Int(dest)) => {
+            let wide = if dest.signed {
+                fb.ins().fcvt_to_sint(types::I64, raw)
+            } else {
+                fb.ins().fcvt_to_uint(types::I64, raw)
+            };
+            let normalized = normalize_int(fb, wide, dest);
+            Ok(if dest.bits == 64 { normalized } else {
+                fb.ins().ireduce(int_machine(dest.bits), normalized)
+            })
+        }
+        (VectorElement::Int(source), VectorElement::Float(dest)) => {
+            let wide = extend_lane(fb, raw, source);
+            Ok(if source.signed {
+                fb.ins().fcvt_from_sint(float_machine(dest), wide)
+            } else {
+                fb.ins().fcvt_from_uint(float_machine(dest), wide)
+            })
+        }
+        (VectorElement::Float(source), VectorElement::Float(dest)) => {
+            match (source, dest) {
+                (FloatType::F32, FloatType::F64) => Ok(fb.ins().fpromote(types::F64, raw)),
+                (FloatType::F64, FloatType::F32) => Ok(fb.ins().fdemote(types::F32, raw)),
+                _ => Ok(raw),
+            }
+        }
+    }
+}
+
+fn dynamic_vector_shuffle(
+    fb: &mut FunctionBuilder<'_>, sources: &[Value], ty: VectorType,
+    mask: Value, mask_ty: VectorType,
+) -> Result<Value, CodegenError> {
+    if sources.is_empty() || sources.len() > 2 {
+        return Err(reject("vector shuffle requires one or two source vectors"));
+    }
+    if mask_ty.lanes != ty.lanes {
+        return Err(reject("vector shuffle mask lane count disagrees"));
+    }
+    let mask_info = match mask_ty.element {
+        VectorElement::Int(info) => info,
+        _ => return Err(reject("vector shuffle mask must have integral elements")),
+    };
+    let mut lanes = Vec::with_capacity(sources.len() * ty.lanes as usize);
+    for source in sources {
+        for lane in 0..ty.lanes {
+            lanes.push(fb.ins().extractlane(*source, lane as u8));
+        }
+    }
+    let total = u32::try_from(lanes.len())
+        .map_err(|_| reject("vector shuffle lane count not representable"))?;
+    if total == 0 || total > 32 || !total.is_power_of_two() {
+        return Err(reject("vector shuffle lane count unsupported"));
+    }
+    let zero = scalar_zero(fb, ty.element);
+    let mut result = fb.ins().splat(ty.cranelift, zero);
+    for lane in 0..ty.lanes {
+        let raw = fb.ins().extractlane(mask, lane as u8);
+        let wide = if mask_info.bits == 64 { raw }
+            else { fb.ins().uextend(types::I64, raw) };
+        let index = fb.ins().band_imm(wide, i64::from(total - 1));
+        let mut selected = lanes[0];
+        for (candidate, value) in lanes.iter().enumerate().skip(1) {
+            let condition = fb.ins().icmp_imm(IntCC::Equal, index, candidate as i64);
+            selected = fb.ins().select(condition, *value, selected);
+        }
+        result = fb.ins().insertlane(result, selected, lane as u8);
+    }
+    Ok(result)
+}
+
+fn static_vector_shuffle(
+    fb: &mut FunctionBuilder<'_>,
+    first: Value, first_ty: VectorType,
+    second: Value, second_ty: VectorType,
+    indices: &[i64], result_ty: VectorType,
+) -> Result<Value, CodegenError> {
+    if indices.is_empty() || indices.len() != result_ty.lanes as usize {
+        return Err(reject("vector shufflevector index/result lane count disagrees"));
+    }
+    let mut lanes = Vec::with_capacity((first_ty.lanes + second_ty.lanes) as usize);
+    for lane in 0..first_ty.lanes {
+        lanes.push(fb.ins().extractlane(first, lane as u8));
+    }
+    for lane in 0..second_ty.lanes {
+        lanes.push(fb.ins().extractlane(second, lane as u8));
+    }
+    let zero = scalar_zero(fb, result_ty.element);
+    let mut result = fb.ins().splat(result_ty.cranelift, zero);
+    for (lane, &index) in indices.iter().enumerate() {
+        let index = usize::try_from(index)
+            .map_err(|_| reject("vector shufflevector negative index"))?;
+        let value = *lanes.get(index)
+            .ok_or_else(|| reject("vector shufflevector index out of range"))?;
+        result = fb.ins().insertlane(result, value, lane as u8);
+    }
+    Ok(result)
+}
+
+fn lower_vector_operand(
+    ctx: &mut FnCtx<'_>, fb: &mut FunctionBuilder<'_>,
+    id: ExpressionId, expected: VectorType,
+) -> Result<Value, CodegenError> {
+    let value = lower_expr(ctx, fb, id)?;
+    let SimdValue::Vector { value, ty } = value else {
+        return Err(reject("vector builtin operand is not a vector value"));
+    };
+    if ty != expected {
+        return Err(reject("vector builtin operand type disagrees with plan"));
+    }
+    Ok(value)
+}
+
+fn lower_builtin_operation(
+    ctx: &mut FnCtx<'_>, fb: &mut FunctionBuilder<'_>, _id: ExpressionId,
+    node: &crate::graph::ExpressionNode,
+) -> Result<SimdValue, CodegenError> {
+    let (raw, kind) = builtin_kind(ctx.variants, node)?;
+    if kind == 1 {
+        if node.operands.len() != 1 {
+            return Err(reject("builtin addressof requires exactly one operand"));
+        }
+        let result_ty = ctx.ts.classify(node.data.type_id
+            .ok_or_else(|| reject("builtin addressof lacks result type"))?)?;
+        let SimdType::Pointer(pointee) = result_ty else {
+            return Err(reject("builtin addressof result is not a pointer"));
+        };
+        let operand = node.operands[0];
+        let operand_node = ctx.graph.expression(operand)
+            .ok_or_else(|| reject("builtin addressof operand missing"))?;
+        if semantic(2, operand_node.data.kind) == 10 {
+            return Err(reject("builtin addressof cannot take a type operand"));
+        }
+        let operand_ty = ctx.ts.canonical(expression_type_id(ctx.graph, operand)?)?;
+        if ctx.ts.canonical(pointee)? != operand_ty {
+            return Err(reject("builtin addressof pointer target disagrees with operand"));
+        }
+        let lv = lvalue_address(ctx, fb, operand)?;
+        return Ok(SimdValue::Pointer { value: lv.address });
+    }
+    if kind == 2 {
+        return Err(reject("retained builtin offsetof unsupported in complex/vector module"));
+    }
+    if !matches!(kind, 3 | 4 | 5) {
+        return Err(reject(format!("unsupported native builtin operation {raw}")));
+    }
+    let plan = plan_vector_builtin(ctx.ts, ctx.graph, ctx.variants, node)?;
+    match plan {
+        VectorBuiltinPlan::Shuffle2 { source, mask, ty, mask_ty } => {
+            let source_value = lower_vector_operand(ctx, fb, source, ty)?;
+            let mask_value = lower_vector_operand(ctx, fb, mask, mask_ty)?;
+            let value = dynamic_vector_shuffle(
+                fb, &[source_value], ty, mask_value, mask_ty)?;
+            Ok(SimdValue::Vector { value, ty })
+        }
+        VectorBuiltinPlan::Shuffle3 { first, second, mask, ty, mask_ty } => {
+            let first_value = lower_vector_operand(ctx, fb, first, ty)?;
+            let second_value = lower_vector_operand(ctx, fb, second, ty)?;
+            let mask_value = lower_vector_operand(ctx, fb, mask, mask_ty)?;
+            let value = dynamic_vector_shuffle(
+                fb, &[first_value, second_value], ty, mask_value, mask_ty)?;
+            Ok(SimdValue::Vector { value, ty })
+        }
+        VectorBuiltinPlan::ShuffleVectorMask { source, mask, ty, mask_ty } => {
+            let source_value = lower_vector_operand(ctx, fb, source, ty)?;
+            let mask_value = lower_vector_operand(ctx, fb, mask, mask_ty)?;
+            let value = dynamic_vector_shuffle(
+                fb, &[source_value], ty, mask_value, mask_ty)?;
+            Ok(SimdValue::Vector { value, ty })
+        }
+        VectorBuiltinPlan::ShuffleVectorIndices {
+            first, second, first_ty, second_ty, result_ty, indices,
+        } => {
+            let first_value = lower_vector_operand(ctx, fb, first, first_ty)?;
+            let second_value = lower_vector_operand(ctx, fb, second, second_ty)?;
+            let value = static_vector_shuffle(
+                fb, first_value, first_ty, second_value, second_ty,
+                &indices, result_ty)?;
+            Ok(SimdValue::Vector { value, ty: result_ty })
+        }
+        VectorBuiltinPlan::ConvertVector { source, source_ty, result_ty } => {
+            let source_value = lower_vector_operand(ctx, fb, source, source_ty)?;
+            let zero = scalar_zero(fb, result_ty.element);
+            let mut result = fb.ins().splat(result_ty.cranelift, zero);
+            for lane in 0..source_ty.lanes {
+                let raw = fb.ins().extractlane(source_value, lane as u8);
+                let converted = convert_lane(
+                    fb, raw, source_ty.element, result_ty.element)?;
+                result = fb.ins().insertlane(result, converted, lane as u8);
+            }
+            Ok(SimdValue::Vector { value: result, ty: result_ty })
+        }
+    }
+}
+
 fn lower_expr(ctx: &mut FnCtx<'_>, fb: &mut FunctionBuilder<'_>, id: ExpressionId)
     -> Result<SimdValue, CodegenError>
 {
@@ -1480,6 +1939,7 @@ fn lower_expr(ctx: &mut FnCtx<'_>, fb: &mut FunctionBuilder<'_>, id: ExpressionI
             Ok(SimdValue::Pointer { value })
         }
         3 => lower_operation(ctx, fb, id, node),
+        11 => lower_builtin_operation(ctx, fb, id, node),
         _ => Err(reject(format!("unsupported expression kind {}", node.data.kind))),
     }
 }
@@ -2811,6 +3271,100 @@ mod tests {
             .expect("native EDG type kind")
     }
 
+    fn raw_expr(semantic_id: u32) -> u32 {
+        (0..4096).find(|&k| semantic(2, k) == semantic_id)
+            .expect("native expression kind")
+    }
+    fn raw_builtin(semantic_id: u32) -> u32 {
+        (0..256).find(|&k| semantic(12, k) == semantic_id)
+            .expect("native builtin-operation kind")
+    }
+    fn vector_builtin_il() -> Il {
+        let mut il = sample_il();
+        il.types.extend([
+            TypeDef { id: TypeId(7), kind: kind(10), related_role: Some(5),
+                related: Some(TypeId(2)) },
+            TypeDef { id: TypeId(8), kind: kind(10), related_role: Some(5),
+                related: Some(TypeId(9)) },
+            TypeDef { id: TypeId(9), kind: kind(0), related_role: None, related: None },
+            TypeDef { id: TypeId(10), kind: kind(1), related_role: None, related: None },
+            TypeDef { id: TypeId(11), kind: kind(10), related_role: Some(5),
+                related: Some(TypeId(10)) },
+        ]);
+        il.c_float_types.push(CFloatType { id: TypeId(9), bits: 32 });
+        il.c_integer_types.push(CIntegerType {
+            id: TypeId(10), bits: 64, signed: true, is_bool: false,
+        });
+        il.type_object_sizes.extend([
+            TypeObjectSize { owner: TypeId(7), bytes: 16, alignment: 16 },
+            TypeObjectSize { owner: TypeId(8), bytes: 16, alignment: 16 },
+            TypeObjectSize { owner: TypeId(9), bytes: 4, alignment: 4 },
+            TypeObjectSize { owner: TypeId(10), bytes: 8, alignment: 8 },
+            TypeObjectSize { owner: TypeId(11), bytes: 16, alignment: 16 },
+        ]);
+        il
+    }
+    fn variant_at(il: &mut Il, path: &str, kind: u32,
+                  payload: crate::NativeExpressionPayload) {
+        il.native_expression_variants.push(crate::NativeExpressionVariant {
+            owner: crate::NativeExpressionOwner::Statement {
+                function: "f".into(), statement_path: "s".into(),
+            },
+            path: path.into(), expression_kind: kind, payload,
+        });
+    }
+    fn expression(path: &str, kind: u32, ty: TypeId, constant: Option<i64>)
+        -> crate::Expression {
+        let parent = if path == "0" { None }
+            else { Some(path.rsplit_once('.').map(|(p, _)| p.to_string())
+                .unwrap_or_default()) };
+        crate::Expression {
+            function: "f".into(), statement_path: "s".into(), path: path.into(),
+            parent, kind, operator: None, type_kind: None, reference: None,
+            type_size: None, type_alignment: None, constant_kind: None,
+            constant_integer: constant, related_type_role: None,
+            related_type_kind: None, type_id: Some(ty), symbol_id: None,
+        }
+    }
+    fn node(path: &str, kind: u32, ty: TypeId, constant: Option<i64>,
+            operands: Vec<usize>) -> crate::graph::ExpressionNode {
+        crate::graph::ExpressionNode {
+            data: expression(path, kind, ty, constant),
+            parent: None,
+            operands: operands.into_iter().map(ExpressionId).collect(),
+            statement: crate::graph::StatementId(0),
+        }
+    }
+    fn graph(nodes: Vec<crate::graph::ExpressionNode>) -> Graph {
+        let mut graph = Graph::default();
+        graph.expressions = nodes;
+        graph
+    }
+    fn plan_builtin(il: &Il, graph: &Graph)
+        -> Result<VectorBuiltinPlan, CodegenError> {
+        let ts = TypeSystem::new(il);
+        let variants = collect_statement_variants(il);
+        plan_vector_builtin(&ts, graph, &variants, &graph.expressions[0])
+    }
+    fn shuffle_nodes(kind: &str, result: TypeId, operand_types: &[TypeId])
+        -> (Il, Graph) {
+        let mut il = vector_builtin_il();
+        let variant_kind = raw_expr(11);
+        let builtin = match kind {
+            "shuffle" => raw_builtin(3),
+            "shufflevector" => raw_builtin(4),
+            "convertvector" => raw_builtin(5),
+            _ => unreachable!(),
+        };
+        variant_at(&mut il, "0", variant_kind,
+            crate::NativeExpressionPayload::BuiltinOperation(builtin));
+        let mut nodes = vec![node("0", variant_kind, result, None,
+            (1..=operand_types.len()).collect())];
+        for (index, &ty) in operand_types.iter().enumerate() {
+            nodes.push(node(&format!("0.{index}"), raw_expr(1), ty, Some(0), vec![]));
+        }
+        (il, graph(nodes))
+    }
     fn sample_il() -> Il {
         let mut il = Il::default();
         il.types.extend([
@@ -2855,5 +3409,311 @@ mod tests {
         assert_eq!(machine_types(&complex).unwrap(), vec![types::F64, types::F64]);
         assert_eq!(machine_types(&SimdType::Complex(ComplexType::Float)).unwrap(),
                    vec![types::F64]);
+    }
+
+    #[test]
+    fn retained_vector_builtin_plans_accept_supported_forms() {
+        let (il, g) = shuffle_nodes("shuffle", TypeId(3), &[TypeId(3), TypeId(3)]);
+        assert!(matches!(plan_builtin(&il, &g).unwrap(),
+            VectorBuiltinPlan::Shuffle2 { .. }));
+
+        let mut il = vector_builtin_il();
+        variant_at(&mut il, "0", raw_expr(11),
+            crate::NativeExpressionPayload::BuiltinOperation(raw_builtin(3)));
+        let g = graph(vec![
+            node("0", raw_expr(11), TypeId(3), None, vec![1, 2, 3]),
+            node("0.0", raw_expr(1), TypeId(3), Some(0), vec![]),
+            node("0.1", raw_expr(1), TypeId(6), Some(0), vec![]),
+            node("0.2", raw_expr(1), TypeId(3), Some(0), vec![]),
+        ]);
+        assert!(matches!(plan_builtin(&il, &g).unwrap(),
+            VectorBuiltinPlan::Shuffle3 { .. }));
+
+        let mut il = vector_builtin_il();
+        variant_at(&mut il, "0", raw_expr(11),
+            crate::NativeExpressionPayload::BuiltinOperation(raw_builtin(4)));
+        let g = graph(vec![
+            node("0", raw_expr(11), TypeId(3), None, vec![1, 2]),
+            node("0.0", raw_expr(1), TypeId(3), Some(0), vec![]),
+            node("0.1", raw_expr(1), TypeId(3), Some(0), vec![]),
+        ]);
+        assert!(matches!(plan_builtin(&il, &g).unwrap(),
+            VectorBuiltinPlan::ShuffleVectorMask { .. }));
+
+        let mut il = vector_builtin_il();
+        variant_at(&mut il, "0", raw_expr(11),
+            crate::NativeExpressionPayload::BuiltinOperation(raw_builtin(4)));
+        let g = graph(vec![
+            node("0", raw_expr(11), TypeId(3), None, vec![1, 2, 3, 4, 5, 6]),
+            node("0.0", raw_expr(1), TypeId(3), Some(0), vec![]),
+            node("0.1", raw_expr(1), TypeId(6), Some(0), vec![]),
+            node("0.2", raw_expr(1), TypeId(1), Some(0), vec![]),
+            node("0.3", raw_expr(1), TypeId(1), Some(4), vec![]),
+            node("0.4", raw_expr(1), TypeId(1), Some(1), vec![]),
+            node("0.5", raw_expr(1), TypeId(1), Some(7), vec![]),
+        ]);
+        assert!(matches!(plan_builtin(&il, &g).unwrap(),
+            VectorBuiltinPlan::ShuffleVectorIndices { .. }));
+
+        let mut il = vector_builtin_il();
+        variant_at(&mut il, "0", raw_expr(11),
+            crate::NativeExpressionPayload::BuiltinOperation(raw_builtin(5)));
+        variant_at(&mut il, "0.1", raw_expr(10),
+            crate::NativeExpressionPayload::TypeOperand(Some(TypeId(8))));
+        let g = graph(vec![
+            node("0", raw_expr(11), TypeId(8), None, vec![1, 2]),
+            node("0.0", raw_expr(1), TypeId(3), Some(0), vec![]),
+            node("0.1", raw_expr(10), TypeId(4), None, vec![]),
+        ]);
+        assert!(matches!(plan_builtin(&il, &g).unwrap(),
+            VectorBuiltinPlan::ConvertVector { .. }));
+    }
+
+    #[test]
+    fn retained_vector_builtins_reject_malformed_nodes_and_operands() {
+        let (_, g) = shuffle_nodes("shuffle", TypeId(3), &[TypeId(3), TypeId(3)]);
+        assert!(plan_builtin(&vector_builtin_il(), &g).is_err());
+
+        let (mut il, g) = shuffle_nodes("shuffle", TypeId(3), &[TypeId(3), TypeId(3)]);
+        il.native_expression_variants.clear();
+        assert!(plan_builtin(&il, &g).is_err());
+
+        let (mut il, g) = shuffle_nodes("shuffle", TypeId(3), &[TypeId(3), TypeId(3)]);
+        il.native_expression_variants[0].payload =
+            crate::NativeExpressionPayload::TypeOperand(Some(TypeId(3)));
+        assert!(plan_builtin(&il, &g).is_err());
+
+        let (mut il, g) = shuffle_nodes("shuffle", TypeId(3), &[TypeId(3), TypeId(3)]);
+        il.native_expression_variants[0].payload =
+            crate::NativeExpressionPayload::BuiltinOperation(999);
+        assert!(plan_builtin(&il, &g).is_err());
+
+        let (mut il, g) = shuffle_nodes("shuffle", TypeId(3), &[TypeId(3), TypeId(3)]);
+        il.native_expression_variants[0].payload =
+            crate::NativeExpressionPayload::BuiltinOperation(raw_builtin(2));
+        assert!(plan_builtin(&il, &g).is_err());
+
+        let (il, g) = shuffle_nodes("shuffle", TypeId(3), &[TypeId(1), TypeId(3)]);
+        assert!(plan_builtin(&il, &g).is_err());
+
+        let (il, g) = shuffle_nodes("shuffle", TypeId(3), &[TypeId(3)]);
+        assert!(plan_builtin(&il, &g).is_err());
+
+        let (il, g) = shuffle_nodes("shuffle", TypeId(3), &[TypeId(3), TypeId(7)]);
+        assert!(plan_builtin(&il, &g).is_err());
+
+        let (il, g) = shuffle_nodes("shuffle", TypeId(3), &[TypeId(3), TypeId(11)]);
+        assert!(plan_builtin(&il, &g).is_err());
+
+        let (il, g) = shuffle_nodes("shuffle", TypeId(3),
+            &[TypeId(3), TypeId(3), TypeId(3), TypeId(3)]);
+        assert!(plan_builtin(&il, &g).is_err());
+
+        let (il, g) = shuffle_nodes("shufflevector", TypeId(3), &[TypeId(3), TypeId(3)]);
+        assert!(matches!(plan_builtin(&il, &g).unwrap(),
+            VectorBuiltinPlan::ShuffleVectorMask { .. }));
+
+        let (il, g) = shuffle_nodes("shufflevector", TypeId(3),
+            &[TypeId(3), TypeId(3), TypeId(1)]);
+        assert!(plan_builtin(&il, &g).is_err());
+        let (il, g) = shuffle_nodes("shufflevector", TypeId(3),
+            &[TypeId(3), TypeId(3), TypeId(1), TypeId(1), TypeId(1), TypeId(1), TypeId(1)]);
+        assert!(plan_builtin(&il, &g).is_err());
+        let (il, g) = shuffle_nodes("shufflevector", TypeId(3),
+            &[TypeId(3), TypeId(7), TypeId(1), TypeId(1), TypeId(1), TypeId(1)]);
+        assert!(plan_builtin(&il, &g).is_err());
+
+        let mut il = vector_builtin_il();
+        variant_at(&mut il, "0", raw_expr(11),
+            crate::NativeExpressionPayload::BuiltinOperation(raw_builtin(4)));
+        let g = graph(vec![
+            node("0", raw_expr(11), TypeId(3), None, vec![1, 2, 3, 4, 5, 6]),
+            node("0.0", raw_expr(1), TypeId(3), Some(0), vec![]),
+            node("0.1", raw_expr(1), TypeId(3), Some(0), vec![]),
+            node("0.2", raw_expr(1), TypeId(1), Some(0), vec![]),
+            node("0.3", raw_expr(1), TypeId(1), Some(-1), vec![]),
+            node("0.4", raw_expr(1), TypeId(1), Some(1), vec![]),
+            node("0.5", raw_expr(1), TypeId(1), Some(7), vec![]),
+        ]);
+        assert!(plan_builtin(&il, &g).is_err());
+        let mut g2 = g.clone();
+        g2.expressions[3] = node("0.2", raw_expr(2), TypeId(1), None, vec![]);
+        assert!(plan_builtin(&il, &g2).is_err());
+        let mut g3 = g.clone();
+        g3.expressions[3] = node("0.2", raw_expr(1), TypeId(1), Some(8), vec![]);
+        assert!(plan_builtin(&il, &g3).is_err());
+        let mut g4 = g.clone();
+        g4.expressions[0].operands.pop();
+        assert!(plan_builtin(&il, &g4).is_err());
+
+        let mut il = vector_builtin_il();
+        variant_at(&mut il, "0", raw_expr(11),
+            crate::NativeExpressionPayload::BuiltinOperation(raw_builtin(5)));
+        let g = graph(vec![
+            node("0", raw_expr(11), TypeId(8), None, vec![1, 2]),
+            node("0.0", raw_expr(1), TypeId(3), Some(0), vec![]),
+            node("0.1", raw_expr(10), TypeId(4), None, vec![]),
+        ]);
+        assert!(plan_builtin(&il, &g).is_err());
+        variant_at(&mut il, "0.1", raw_expr(10),
+            crate::NativeExpressionPayload::TypeOperand(Some(TypeId(7))));
+        assert!(plan_builtin(&il, &g).is_err());
+        let mut il2 = vector_builtin_il();
+        variant_at(&mut il2, "0", raw_expr(11),
+            crate::NativeExpressionPayload::BuiltinOperation(raw_builtin(5)));
+        variant_at(&mut il2, "0.1", raw_expr(10),
+            crate::NativeExpressionPayload::TypeOperand(Some(TypeId(8))));
+        assert!(matches!(plan_builtin(&il2, &g).unwrap(),
+            VectorBuiltinPlan::ConvertVector { .. }));
+        il2.native_expression_variants[1].payload =
+            crate::NativeExpressionPayload::TypeOperand(Some(TypeId(3)));
+        assert!(plan_builtin(&il2, &g).is_err());
+        il2.native_expression_variants[1].payload =
+            crate::NativeExpressionPayload::TypeOperand(Some(TypeId(8)));
+        let mut bad_dest = g.clone();
+        bad_dest.expressions[0].operands[1] = ExpressionId(1);
+        assert!(plan_builtin(&il2, &bad_dest).is_err());
+
+        let (mut il, g) = shuffle_nodes("shuffle", TypeId(3), &[TypeId(3), TypeId(3)]);
+        let extra = il.native_expression_variants[0].clone();
+        il.native_expression_variants.push(extra);
+        assert!(plan_builtin(&il, &g).is_err());
+    }
+}
+
+#[cfg(test)]
+mod audit_vector_builtin_oracle_tests {
+    use std::process::Command;
+
+    #[test]
+    fn gcc_execution_oracle_covers_retained_vector_builtins() {
+        let dir = std::env::temp_dir().join(format!(
+            "edg-vector-builtins-{}-{:?}",
+            std::process::id(), std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("vector_builtins.c");
+        std::fs::write(&source, r#"
+typedef int v4si __attribute__((vector_size(16)));
+typedef unsigned v4ui __attribute__((vector_size(16)));
+typedef float v4sf __attribute__((vector_size(16)));
+typedef long v2di __attribute__((vector_size(16)));
+typedef unsigned long v2dui __attribute__((vector_size(16)));
+typedef double v2df __attribute__((vector_size(16)));
+v4si sh2(v4si a, v4si m) { return __builtin_shuffle(a, m); }
+v4sf sh2f(v4sf a, v4ui m) { return __builtin_shuffle(a, m); }
+v4si sh3(v4si a, v4si b, v4si m) { return __builtin_shuffle(a, b, m); }
+v4sf sh3f(v4sf a, v4sf b, v4ui m) { return __builtin_shuffle(a, b, m); }
+v4si sv(v4si a, v4si b) { return __builtin_shufflevector(a, b, 3, 4, 0, 7); }
+v2di sv2(v2di a, v2di b) { return __builtin_shufflevector(a, b, 1, 2); }
+#ifdef BASELINE_GCC
+v4si svm(v4si a, v4ui m) { return __builtin_shuffle(a, m); }
+#else
+v4si svm(v4si a, v4ui m) { return __builtin_shufflevector(a, m); }
+#endif
+v4sf cvif(v4si a) { return __builtin_convertvector(a, v4sf); }
+v4si cvfi(v4sf a) { return __builtin_convertvector(a, v4si); }
+v4sf cvuf(v4ui a) { return __builtin_convertvector(a, v4sf); }
+v4ui cvfu(v4sf a) { return __builtin_convertvector(a, v4ui); }
+v2df cvld(v2di a) { return __builtin_convertvector(a, v2df); }
+v2di cvdl(v2df a) { return __builtin_convertvector(a, v2di); }
+v2df cvud(v2dui a) { return __builtin_convertvector(a, v2df); }
+v2dui cvdu(v2df a) { return __builtin_convertvector(a, v2dui); }
+"#).unwrap();
+        let driver = dir.join("driver.c");
+        std::fs::write(&driver, r#"
+#include <stdio.h>
+typedef int v4si __attribute__((vector_size(16)));
+typedef unsigned v4ui __attribute__((vector_size(16)));
+typedef float v4sf __attribute__((vector_size(16)));
+typedef long v2di __attribute__((vector_size(16)));
+typedef unsigned long v2dui __attribute__((vector_size(16)));
+typedef double v2df __attribute__((vector_size(16)));
+extern v4si sh2(v4si, v4si); extern v4sf sh2f(v4sf, v4ui);
+extern v4si sh3(v4si, v4si, v4si); extern v4sf sh3f(v4sf, v4sf, v4ui);
+extern v4si sv(v4si, v4si); extern v2di sv2(v2di, v2di);
+extern v4si svm(v4si, v4ui);
+extern v4sf cvif(v4si); extern v4si cvfi(v4sf);
+extern v4sf cvuf(v4ui); extern v4ui cvfu(v4sf);
+extern v2df cvld(v2di); extern v2di cvdl(v2df);
+extern v2df cvud(v2dui); extern v2dui cvdu(v2df);
+static void pi(const char *n, v4si v) {
+    printf("%s %d %d %d %d\n", n, v[0], v[1], v[2], v[3]);
+}
+static void pui(const char *n, v4ui v) {
+    printf("%s %u %u %u %u\n", n, v[0], v[1], v[2], v[3]);
+}
+static void pf(const char *n, v4sf v) {
+    printf("%s %a %a %a %a\n", n, v[0], v[1], v[2], v[3]);
+}
+static void pl(const char *n, v2di v) { printf("%s %ld %ld\n", n, v[0], v[1]); }
+static void pul(const char *n, v2dui v) { printf("%s %lu %lu\n", n, v[0], v[1]); }
+static void pd(const char *n, v2df v) { printf("%s %a %a\n", n, v[0], v[1]); }
+int main(void) {
+    v4si a = {10,20,30,40}, b = {100,200,300,400};
+    v4si m0 = {-1,4,5,7}, m1 = {100,12,8,3}, m2 = {0,1,2,3}, m3 = {4,5,6,7};
+    v4ui um = {3,100,4,1};
+    v4sf fa = {1.5f,2.5f,3.5f,4.5f}, fb = {2.5f,3.5f,4.5f,5.5f};
+    v4si masks[4] = {m0, m1, m2, m3};
+    for (int i = 0; i < 4; i++) {
+        pi("sh2", sh2(a, masks[i]));
+        pi("sh3", sh3(a, b, masks[i]));
+        pi("sh3r", sh3(a, b, masks[3 - i]));
+    }
+    pf("sh2f", sh2f(fa, um));
+    pf("sh3f", sh3f(fa, fb, um));
+    pi("sv", sv(a, b));
+    v2di da = {11,22}, db = {33,44};
+    pl("sv2", sv2(da, db));
+    pi("svm", svm(a, um));
+    v4si ia = {-7,0,42,100000};
+    pf("cvif", cvif(ia));
+    v4sf fv = {-3.75f,0.25f,7.0f,1000.0f};
+    pi("cvfi", cvfi(fv));
+    v4ui ua = {7u,1000u,3000000u,4000000000u};
+    pf("cvuf", cvuf(ua));
+    v4sf ufv = {0.0f,7.0f,1000.0f,3000000.0f};
+    pui("cvfu", cvfu(ufv));
+    v2di ld = {-9007199254740992L,9007199254740992L};
+    pd("cvld", cvld(ld));
+    v2df dv = {-3.0,9007199254740992.0};
+    pl("cvdl", cvdl(dv));
+    v2dui lu = {0ul,18446744073709549568ul};
+    pd("cvud", cvud(lu));
+    v2df dv2 = {0.0,18446744073709549568.0};
+    pul("cvdu", cvdu(dv2));
+    return 0;
+}
+"#).unwrap();
+        let compiled = crate::compile(&[
+            "edgcpfe", "--gcc", "--c11", "--no_strict_gnu",
+            "--gnu_version", "150300", source.to_str().unwrap(),
+        ]).expect("EDG snapshot for vector builtins");
+        assert_eq!(compiled.status, 0);
+        let object = crate::codegen::emit_edg_object(&compiled.il)
+            .expect("retained vector builtins must lower through SIMD CFG");
+        let object_path = dir.join("vector_builtins.o");
+        std::fs::write(&object_path, object).unwrap();
+        let gcc_program = dir.join("gcc_vector_builtins");
+        let edg_program = dir.join("edg_vector_builtins");
+        let gcc = Command::new("gcc")
+            .args(["-std=gnu11", "-O2", "-DBASELINE_GCC"])
+            .arg(&source).arg(&driver).arg("-o").arg(&gcc_program)
+            .output().unwrap();
+        assert!(gcc.status.success(), "GCC baseline build failed: {}",
+            String::from_utf8_lossy(&gcc.stderr));
+        let link = Command::new("gcc")
+            .args(["-std=gnu11", "-O2"])
+            .arg(&object_path).arg(&driver).arg("-o").arg(&edg_program)
+            .output().unwrap();
+        assert!(link.status.success(), "generated object link failed: {}",
+            String::from_utf8_lossy(&link.stderr));
+        let baseline = Command::new(&gcc_program).output().unwrap();
+        assert!(baseline.status.success());
+        let generated = Command::new(&edg_program).output().unwrap();
+        assert!(generated.status.success());
+        assert!(!baseline.stdout.is_empty());
+        assert_eq!(baseline.stdout, generated.stdout,
+            "vector builtin GCC differential mismatch");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
