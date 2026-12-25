@@ -1209,7 +1209,7 @@ impl Graph {
             il.types.iter().map(|ty|ty.id).collect();
         for ty in &il.types {
             let expected=match unsafe {edgcpp_codegen_kind(4,ty.kind)} {
-                5=>1, 6=>2, 3=>4,
+                5=>1, 6=>2, 3=>4, 10=>5,
                 2 if il.cpp_language==Some(false)=>3,
                 _=>continue,
             };
@@ -1289,11 +1289,12 @@ impl Graph {
             }
             // Native role numbers are pinned by cpp/bridge.cpp::emit_type:
             // 1 pointer pointee, 2 array element, 3 routine return,
-            // 4 typedef/qualified underlying type. Other owner kinds
-            // cannot have relationships in the exported wire format.
+            // 4 typedef/qualified underlying type, 5 GNU vector element.
+            // Other owner kinds cannot have relationships in the exported
+            // wire format.
             if let Some(role)=ty.related_role {
                 let expected=match unsafe { edgcpp_codegen_kind(4,ty.kind) } {
-                    5 => 1, 6 => 2, 2 => 3, 3 => 4, _ => 0,
+                    5 => 1, 6 => 2, 2 => 3, 3 => 4, 10 => 5, _ => 0,
                 };
                 if role != expected {
                     return Err(GraphError::InvalidTypeRelation(ty.id));
