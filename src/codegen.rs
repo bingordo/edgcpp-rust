@@ -705,6 +705,12 @@ fn lower_block(
                 }
                 continuation = Some(lower_statement(graph, id, parameters, locals, il)?);
             }
+            22 => {
+                if node.expression.is_some() || !node.children.is_empty() {
+                    return Err(CodegenError::InvalidFunction(
+                        "empty statement has an expression or nested statement".into()));
+                }
+            }
             _ => return Err(CodegenError::InvalidFunction(format!(
                 "unsupported EDG block statement kind {}", node.data.kind))),
         }

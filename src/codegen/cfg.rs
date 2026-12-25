@@ -868,6 +868,12 @@ fn lower(
             }
             Ok(vec![Stmt::Case(cases[0].value.map(|low|(low,cases[0].high.unwrap_or(low))))])
         }
+        22 => {
+            if node.expression.is_some() || !node.children.is_empty() {
+                return Err(invalid("empty statement has an expression or nested statement"));
+            }
+            Ok(Vec::new())
+        }
         10 | 11 => {
             let sem = semantic(1, node.data.kind);
             let matching: Vec<_> = il.loop_transfers.iter()
@@ -9194,6 +9200,115 @@ mod audit_retained_expression_tests {
             cleanup:Some(crate::SymbolId(2)),
         });
         assert!(cfg_local_type(&cleanup,&cleanup.local_variables[0]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod audit_retained_empty_statement_tests {
+    use super::*;
+
+    fn raw_stmt(semantic_id:u32)->u32 {
+        (0..4096).find(|&kind| semantic(1,kind)==semantic_id)
+            .expect("native statement kind")
+    }
+    fn raw_expr(semantic_id:u32)->u32 {
+        (0..4096).find(|&kind| semantic(2,kind)==semantic_id)
+            .expect("native expression kind")
+    }
+    fn expression_node(kind:u32,operands:Vec<ExpressionId>)->crate::graph::ExpressionNode {
+        crate::graph::ExpressionNode{
+            data:crate::Expression{function:"f".into(),statement_path:"0".into(),
+                path:"0".into(),parent:None,kind,operator:None,type_kind:None,
+                reference:None,type_size:None,type_alignment:None,constant_kind:None,
+                constant_integer:None,related_type_role:None,related_type_kind:None,
+                type_id:None,symbol_id:None},
+            parent:None,operands,statement:crate::graph::StatementId(0),
+        }
+    }
+    fn empty_graph(children:Vec<crate::graph::StatementId>,
+                   expression:Option<ExpressionId>)->Graph {
+        let mut graph=Graph::default();
+        graph.statements.push(crate::graph::StatementNode{
+            data:crate::Statement{function:"f".into(),path:"0".into(),parent:None,
+                kind:raw_stmt(22)},
+            parent:None,children,expression,
+        });
+        graph
+    }
+    fn lower_root(graph:&Graph,il:&Il)->Result<Vec<Stmt>,CodegenError> {
+        let calls=HashMap::new();
+        let catalog=LoweringCatalog::new(il,&calls);
+        let params=SymbolSlots::new(Vec::<crate::SymbolId>::new(),|s|*s);
+        let locals=SymbolSlots::new(Vec::<&crate::LocalVariable>::new(),|v|v.symbol);
+        lower(graph,crate::graph::StatementId(0),&params,&locals,il,&catalog)
+    }
+
+    #[test]
+    fn retained_empty_statement_is_noop_only_when_truly_empty() {
+        let il=Il::default();
+        assert!(lower_root(&empty_graph(vec![],None),&il)
+            .expect("verified empty statement").is_empty());
+
+        let mut expression=empty_graph(vec![],Some(ExpressionId(0)));
+        expression.expressions.push(expression_node(raw_expr(1),vec![]));
+        let error=lower_root(&expression,&il).expect_err("expression must reject");
+        assert!(format!("{error:?}").contains("empty statement"),
+            "unexpected expression diagnostic: {error:?}");
+
+        let children=empty_graph(vec![crate::graph::StatementId(0)],None);
+        let error=lower_root(&children,&il).expect_err("nested statement must reject");
+        assert!(format!("{error:?}").contains("empty statement"),
+            "unexpected children diagnostic: {error:?}");
+
+        // An expression statement with a missing operand must not be
+        // projected to the empty-statement no-op either.
+        let mut malformed_expression=Graph::default();
+        malformed_expression.statements.push(crate::graph::StatementNode{
+            data:crate::Statement{function:"f".into(),path:"0".into(),parent:None,
+                kind:raw_stmt(6)},
+            parent:None,children:vec![],expression:Some(ExpressionId(0)),
+        });
+        malformed_expression.expressions.push(
+            expression_node(raw_expr(3),vec![]));
+        assert!(lower_root(&malformed_expression,&il).is_err(),
+            "expression with missing operands must not become empty");
+
+        let mut unknown=empty_graph(vec![],None);
+        unknown.statements[0].data.kind=255;
+        assert_eq!(semantic(1,255),0);
+        let error=lower_root(&unknown,&il).expect_err("unknown kind must reject");
+        assert!(format!("{error:?}").contains("unsupported EDG statement"),
+            "unexpected unknown-kind diagnostic: {error:?}");
+    }
+
+    #[test]
+    fn retained_empty_statement_keeps_adjacent_label_target() {
+        let mut il=Il::default();
+        il.symbols.push(crate::Symbol{
+            id:crate::SymbolId(4),kind:4,name:"done".into(),
+        });
+        for (path,parent,kind) in [
+            ("0",None,raw_stmt(2)),
+            ("0.block.0",Some("0"),raw_stmt(11)),
+            ("0.block.1",Some("0"),raw_stmt(22)),
+        ] {
+            il.statements.push(crate::Statement{
+                function:"f".into(),path:path.into(),
+                parent:parent.map(str::to_owned),kind,
+            });
+        }
+        il.statement_labels.push(crate::StatementLabel{
+            function:"f".into(),statement_path:"0.block.0".into(),
+            label:crate::SymbolId(4),definition:true,
+        });
+        let graph=Graph::from_il(&il).expect("valid label and empty sibling");
+        assert_eq!(graph.label_target(crate::SymbolId(4)),
+            Some(crate::graph::StatementId(1)));
+        let lowered=lower_root(&graph,&il).expect("label and empty lower");
+        assert_eq!(lowered.len(),1);
+        assert!(matches!(lowered[0],Stmt::Label(label)
+            if label==crate::SymbolId(4)),
+            "label target must survive the retained empty statement");
     }
 }
 

@@ -5660,6 +5660,9 @@ extern "C" unsigned edgcpp_codegen_kind(unsigned category, unsigned value)
     if (value == static_cast<unsigned>(stmk_try_block)) return 19;
     if (value == static_cast<unsigned>(stmk_if_consteval)) return 20;
     if (value == static_cast<unsigned>(stmk_if_not_consteval)) return 21;
+    // stmk_empty owns no expression, body or variant fields. Keep it
+    // distinct from stmk_expr and every unmapped kind (which returns 0).
+    if (value == static_cast<unsigned>(stmk_empty)) return 22;
   } else if (category == 2) {
     if (value == static_cast<unsigned>(enk_constant)) return 1;
     if (value == static_cast<unsigned>(enk_variable)) return 2;

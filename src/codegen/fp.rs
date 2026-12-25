@@ -3424,6 +3424,11 @@ fn lower_fp_leaf(
     let function=&node.data.function;
     let simple_children=node.children.is_empty();
     match super::semantic(1,node.data.kind) {
+        22 if simple_children=>{
+            if node.expression.is_some() {
+                return Err(reject("empty FP statement has an unexpected expression"));
+            }
+        }
         10|11=>{
             let transfer=ctx.metadata.transfers.get(&(function.as_str(),path.as_str()))
                 .copied().flatten();
