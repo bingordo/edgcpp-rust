@@ -65,7 +65,8 @@
     "RECORD_NATIVE_EXTENDED_FLOAT_TYPE": 124,
     "RECORD_LONG_DOUBLE_CONSTANT": 125,
     "RECORD_LONG_DOUBLE_INITIALIZER": 126,
-    "RECORD_LONG_DOUBLE_GLOBAL_INITIALIZER": 127
+    "RECORD_LONG_DOUBLE_GLOBAL_INITIALIZER": 127,
+    "RECORD_NATIVE_IMPLICIT_VECTOR_CAST": 128
   },
   "record_arities": {
     "1": 1,
@@ -194,7 +195,8 @@
     "124": 2,
     "125": 6,
     "126": 6,
-    "127": 4
+    "127": 4,
+    "128": 4
   },
   "record_field_tags": {
     "1": [
@@ -1048,6 +1050,12 @@
       "UNSIGNED",
       "UNSIGNED",
       "UNSIGNED",
+      "UNSIGNED"
+    ],
+    "128": [
+      "TEXT",
+      "TEXT",
+      "TEXT",
       "UNSIGNED"
     ]
   }

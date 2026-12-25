@@ -208,6 +208,7 @@ pub enum GraphError {
     InvalidCallOperandPath { function: String, statement: String, path: String },
     InvalidExpressionOperandPath { function: String, statement: String, path: String },
     InvalidImplicitPointerCast { function: String, statement: String, path: String },
+    InvalidImplicitVectorCast { function: String, statement: String, path: String },
     InvalidSupplementalBlock,
 }
 
@@ -255,6 +256,7 @@ pub struct Graph {
     pub initializer_expressions: Vec<InitializerExpression>,
     pub calls: Vec<CallSite>,
     implicit_pointer_cast_source_by_expression: HashMap<ExpressionId, TypeId>,
+    implicit_vector_cast_source_by_expression: HashMap<ExpressionId, TypeId>,
     routine_by_function: HashMap<String, SymbolId>,
     routine_function_by_id: HashMap<SymbolId, String>,
     label_definitions: HashMap<SymbolId, StatementId>,
@@ -2430,6 +2432,29 @@ impl Graph {
                     .insert(id,implicit.source_type).is_some()
             {return Err(bad());}
         }
+        // Native event 128 names a compiler-generated eok_cast wrapper between
+        // GNU vector types and its pre-conversion source type. Explicit source
+        // casts never carry this provenance and follow cast semantics instead.
+        for implicit in &il.implicit_vector_casts {
+            let bad=||GraphError::InvalidImplicitVectorCast {
+                function:implicit.function.clone(),
+                statement:implicit.statement_path.clone(),path:implicit.path.clone(),
+            };
+            let key=(implicit.function.clone(),implicit.statement_path.clone(),
+                implicit.path.clone());
+            let id=*emap.get(&key).ok_or_else(bad)?;
+            let expr=&graph.expressions[id.0];
+            if unsafe {edgcpp_codegen_kind(2,expr.data.kind)}!=3 ||
+                expr.data.operator.map(|op|unsafe {edgcpp_codegen_kind(3,op)})!=Some(16) ||
+                expr.operands.len()!=1 ||
+                expr.data.type_id.is_none() ||
+                expr.operands.first().and_then(|child|
+                    graph.expressions[child.0].data.type_id)!=Some(implicit.source_type) ||
+                !type_map.contains_key(&implicit.source_type) ||
+                graph.implicit_vector_cast_source_by_expression
+                    .insert(id,implicit.source_type).is_some()
+            {return Err(bad());}
+        }
         // Every call expression must carry its semantic operand offset.
         // A lost call-site event must not silently turn an ordinary function
         // call into an unrelated expression tree.
@@ -3480,6 +3505,12 @@ impl Graph {
     }
     pub fn implicit_pointer_cast_source(&self,id:ExpressionId) -> Option<TypeId> {
         self.implicit_pointer_cast_source_by_expression.get(&id).copied()
+    }
+
+    /// Original source vector type for a native compiler-generated conversion
+    /// wrapper. Explicit source casts are absent from this map.
+    pub fn implicit_vector_cast_source(&self,id:ExpressionId) -> Option<TypeId> {
+        self.implicit_vector_cast_source_by_expression.get(&id).copied()
     }
     pub fn type_detail(&self, id: TypeId) -> Option<&TypeDetail> {
         self.type_details.iter().find(|d| d.owner == id)
@@ -6998,6 +7029,57 @@ mod tests {
         il.implicit_pointer_casts[0].path="0.99".into();
         assert!(matches!(Graph::from_il(&il),
             Err(GraphError::InvalidImplicitPointerCast{..})));
+    }
+
+    #[test]
+    fn validated_implicit_vector_casts_retain_source_type_by_expression_id() {
+        let op=(0..4096).find(|&v|unsafe {edgcpp_codegen_kind(3,v)}==16)
+            .expect("native EDG eok_cast");
+        let expr_kind=(0..4096).find(|&v|unsafe {edgcpp_codegen_kind(2,v)}==3)
+            .expect("native EDG expression operation");
+        let mut il=Il::default();
+        let integer=native_type_kind_for_semantic(1);
+        let vector=native_type_kind_for_semantic(10);
+        il.types.extend([
+            TypeDef{id:TypeId(1),kind:integer,related_role:None,related:None},
+            TypeDef{id:TypeId(2),kind:vector,related_role:Some(5),related:Some(TypeId(1))},
+            TypeDef{id:TypeId(3),kind:vector,related_role:Some(5),related:Some(TypeId(1))},
+        ]);
+        il.statements.push(Statement{
+            function:"f".into(),path:"0".into(),parent:None,kind:1,
+        });
+        for (path,parent,kind,operator,ty) in [
+            ("0",None,expr_kind,Some(op),TypeId(3)),
+            ("0.0",Some("0"),1,None,TypeId(2)),
+        ] {
+            il.expressions.push(Expression {
+                function:"f".into(),statement_path:"0".into(),
+                path:path.into(),parent:parent.map(str::to_owned),
+                kind,operator,type_id:Some(ty),
+                type_kind:None,reference:None,type_size:None,
+                type_alignment:None,constant_kind:None,constant_integer:None,
+                related_type_role:None,related_type_kind:None,symbol_id:None,
+            });
+        }
+        let record=crate::ImplicitVectorCast {
+            function:"f".into(),statement_path:"0".into(),
+            path:"0".into(),source_type:TypeId(2),
+        };
+        il.implicit_vector_casts.push(record.clone());
+        let graph=Graph::from_il(&il).expect("native vector cast source provenance");
+        assert_eq!(graph.implicit_vector_cast_source(ExpressionId(0)),Some(TypeId(2)));
+        assert_eq!(graph.implicit_vector_cast_source(ExpressionId(1)),None);
+        il.implicit_vector_casts[0].source_type=TypeId(3);
+        assert!(matches!(Graph::from_il(&il),
+            Err(GraphError::InvalidImplicitVectorCast{..})));
+        il.implicit_vector_casts[0]=record.clone();
+        il.implicit_vector_casts.push(record.clone());
+        assert!(matches!(Graph::from_il(&il),
+            Err(GraphError::InvalidImplicitVectorCast{..})));
+        il.implicit_vector_casts.pop();
+        il.implicit_vector_casts[0].path="0.99".into();
+        assert!(matches!(Graph::from_il(&il),
+            Err(GraphError::InvalidImplicitVectorCast{..})));
     }
 
     #[test]

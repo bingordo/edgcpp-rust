@@ -335,6 +335,9 @@ pub struct Il {
     /// Native compiler-generated pointer conversion wrappers, retaining the
     /// operand source C type before EDG inserts an implicit cast.
     pub implicit_pointer_casts: Vec<ImplicitPointerCast>,
+    /// Native compiler-generated vector conversion wrappers, retaining the
+    /// operand source C type before EDG inserts an implicit cast.
+    pub implicit_vector_casts: Vec<ImplicitVectorCast>,
 }
 
 /// Per-compilation identity for a declaration or referenced symbol.
@@ -1654,6 +1657,17 @@ pub struct ImplicitPointerCast {
     pub source_type: TypeId,
 }
 
+/// Original source-operand C type for a native compiler-generated GNU vector
+/// cast. Explicit source casts never emit this event. The expression path
+/// identifies the cast wrapper, not its child or surrounding assignment.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ImplicitVectorCast {
+    pub function: String,
+    pub statement_path: String,
+    pub path: String,
+    pub source_type: TypeId,
+}
+
 /// Owned namespace tree. Declarations are grouped by the namespace in
 /// which they occur; all strings and nodes are independent of EDG memory.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -2004,6 +2018,7 @@ fn callback_record_count(il: &Il, kind: u32) -> Option<usize> {
         53 => Some(il.statement_switch_cases.len()),
         18 => Some(il.calls.len()),
         70 => Some(il.implicit_pointer_casts.len()),
+        128 => Some(il.implicit_vector_casts.len()),
         _ => None,
     }
 }
@@ -3593,6 +3608,15 @@ unsafe fn collect_event(output: &mut Il, seen: &mut WireSeen, kind: u32,
             if function.is_empty() || statement_path.is_empty() ||
                 path.is_empty() || source==0 {return;}
             output.implicit_pointer_casts.push(ImplicitPointerCast {
+                function,statement_path,path,source_type:TypeId(source),
+            });
+        }
+        128 => {
+            let (Some(function),Some(statement_path),Some(path),Some(source)) =
+                (t(0),t(1),t(2),n(3)) else {return;};
+            if function.is_empty() || statement_path.is_empty() ||
+                path.is_empty() || source==0 {return;}
+            output.implicit_vector_casts.push(ImplicitVectorCast {
                 function,statement_path,path,source_type:TypeId(source),
             });
         }

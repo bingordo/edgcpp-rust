@@ -605,6 +605,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             implicit.function,implicit.statement_path,
             implicit.path,implicit.source_type.0);
     }
+    for implicit in &result.il.implicit_vector_casts {
+        println!("implicit vector cast {} statement={} path={} source_type={}",
+            implicit.function,implicit.statement_path,
+            implicit.path,implicit.source_type.0);
+    }
     for detail in &result.il.type_details {
         println!("type detail id={} reference={} rvalue={} qualifiers={:?}",
             detail.owner.0, detail.is_reference, detail.is_rvalue_reference, detail.qualifiers);

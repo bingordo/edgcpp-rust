@@ -64,6 +64,7 @@ enum : uint32_t {
   RECORD_LONG_DOUBLE_CONSTANT = 125,
   RECORD_LONG_DOUBLE_INITIALIZER = 126,
   RECORD_LONG_DOUBLE_GLOBAL_INITIALIZER = 127,
+  RECORD_NATIVE_IMPLICIT_VECTOR_CAST = 128,
 };
 
 // Validate field tags before emitting typed native wire records.
@@ -1333,6 +1334,16 @@ static bool wire_record_field_tags_valid(
   }
   case 127: {
     const uint8_t masks[] = {4, 4, 4, 4};
+    if (fields.size() != sizeof(masks) / sizeof(masks[0])) return false;
+    size_t index = 0;
+    for (const auto &field : fields) {
+      if (field.tag > WIRE_SIGNED ||
+          (masks[index++] & (1u << field.tag)) == 0) return false;
+    }
+    return true;
+  }
+  case 128: {
+    const uint8_t masks[] = {2, 2, 2, 4};
     if (fields.size() != sizeof(masks) / sizeof(masks[0])) return false;
     size_t index = 0;
     for (const auto &field : fields) {

@@ -3368,12 +3368,21 @@ static bool emit_expr_node(an_expr_node_ptr node, const std::string &function,
     an_expr_node_ptr source = node->variant.operation.operands;
     if (source != nullptr && source->type != nullptr &&
         object_initializer_type(node->type) != nullptr &&
-        object_initializer_type(source->type) != nullptr &&
-        object_initializer_type(node->type)->kind == tk_pointer &&
-        object_initializer_type(source->type)->kind == tk_pointer) {
+        object_initializer_type(source->type) != nullptr) {
+      const auto target_type = object_initializer_type(node->type);
+      const auto source_type = object_initializer_type(source->type);
       const uint32_t original = emit_type(source->type, 0);
-      if (original != 0) {
+      if (original != 0 && target_type->kind == tk_pointer &&
+          source_type->kind == tk_pointer) {
         emit_record(RECORD_IMPLICIT_POINTER_CAST,
+                    {txt(function), txt(stmt_path), txt(path), num(original)});
+      }
+      // GNU C permits some implicit conversions between like-sized vector
+      // types. Retain the compiler-generated cast wrapper so explicit source
+      // representation casts remain a distinct lowering path.
+      if (original != 0 && target_type->kind == tk_vector &&
+          source_type->kind == tk_vector) {
+        emit_record(RECORD_NATIVE_IMPLICIT_VECTOR_CAST,
                     {txt(function), txt(stmt_path), txt(path), num(original)});
       }
     }
