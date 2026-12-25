@@ -6053,6 +6053,25 @@ fn emit_body(
     }
     Ok(live)
 }
+#[derive(Clone, Copy)]
+enum ScalarRelocationTarget {
+    Symbol(crate::SymbolId),
+    Literal(u32),
+}
+
+#[derive(Clone, Copy)]
+struct ScalarRelocation {
+    offset: usize,
+    target: ScalarRelocationTarget,
+    addend: i64,
+}
+
+#[derive(Clone)]
+struct ScalarLiteral {
+    id: u32,
+    bytes: Vec<u8>,
+}
+
 #[derive(Clone)]
 struct ScalarGlobal {
     symbol: crate::SymbolId,
@@ -6062,7 +6081,7 @@ struct ScalarGlobal {
     linkage: Linkage,
     tls: bool,
     initializer: Option<Vec<u8>>,
-    relocations: Vec<(usize,crate::SymbolId,i64)>,
+    relocations: Vec<ScalarRelocation>,
     storage_bytes: usize,
     alignment: u64,
 }
@@ -6080,20 +6099,12 @@ fn requires_c_global_definition(meta: &crate::GlobalVariable, cpp: Option<bool>)
 /// byte. Reject any intersection with a previously accepted relocation:
 /// packed or malformed native layouts must not create overlapping writes.
 /// All operations are checked before passing offsets to the ELF backend.
+#[cfg(test)]
 fn validate_aggregate_relocations(
     relocations:&mut [(usize,crate::SymbolId,i64)],storage_bytes:usize,
 )->Result<(),CodegenError> {
-    relocations.sort_unstable_by_key(|r|r.0);
-    let mut previous_end=0;
-    for &(start,_,_) in relocations.iter() {
-        let end=start.checked_add(8)
-            .ok_or_else(||invalid("aggregate relocation offset out of range"))?;
-        if start<previous_end || end>storage_bytes {
-            return Err(invalid("unsupported/overlapping aggregate pointer relocation"));
-        }
-        previous_end=end;
-    }
-    Ok(())
+    super::validate_pointer_relocation_ranges(
+        relocations,storage_bytes,|relocation|relocation.0)
 }
 
 /// Index exact source identities, retaining ambiguity rather than accepting
@@ -6165,12 +6176,25 @@ fn cfg_global_layout(il:&Il,declared:crate::TypeId,name:&str)
 }
 /// Resolve referenced globals, plus externally visible C definitions.
 /// Omit unsupported unrelated C++ types until full C++ global lowering exists.
-fn compile_globals(il: &Il) -> Result<Vec<ScalarGlobal>, CodegenError> {
+fn compile_globals(il: &Il)
+    -> Result<(Vec<ScalarGlobal>, Vec<ScalarLiteral>), CodegenError>
+{
     let mut seen = HashSet::new();
     let mut result = Vec::new();
     let initializers=GlobalInitializerIndex::new(il);
+    let literals=super::checked_static_literals(il)?;
     let mut metadata=HashMap::new();
     for g in &il.global_variables {metadata.entry(g.symbol).or_insert(g);}
+    for relocation in &il.global_literal_relocations {
+        if !metadata.contains_key(&relocation.symbol) {
+            return Err(invalid("literal relocation owner is not a native global"));
+        }
+    }
+    for relocation in &il.global_routine_relocations {
+        if !metadata.contains_key(&relocation.symbol) {
+            return Err(invalid("routine relocation owner is not a native global"));
+        }
+    }
     let mut declared_types=HashMap::new();
     for t in &il.symbol_types {declared_types.entry(t.symbol).or_insert(t.ty);}
     let mut layouts=HashMap::<crate::TypeId,CfgGlobalLayout>::new();
@@ -6223,13 +6247,12 @@ fn compile_globals(il: &Il) -> Result<Vec<ScalarGlobal>, CodegenError> {
         }
         let declared=*declared_types.get(&id)
             .ok_or_else(||invalid("global missing declared type"))?;
-        // Native record 51 images leave a zero pointer slot for literal or
-        // routine relocations. The CFG does not materialize those target
+        // Native record 51 images leave an exact zero slot for routine
+        // relocations; the CFG does not materialize those routine target
         // objects yet, so never silently emit the zero slot.
-        if il.global_literal_relocations.iter().any(|r|r.symbol==id) ||
-           il.global_routine_relocations.iter().any(|r|r.symbol==id) {
+        if il.global_routine_relocations.iter().any(|r|r.symbol==id) {
             return Err(invalid(format!(
-                "global {name} has unsupported literal/routine initializer relocation")));
+                "global {name} has unsupported routine initializer relocation")));
         }
         let layout=match layouts.entry(declared) {
             std::collections::hash_map::Entry::Occupied(e)=>*e.get(),
@@ -6272,25 +6295,67 @@ fn compile_globals(il: &Il) -> Result<Vec<ScalarGlobal>, CodegenError> {
                 if super::checked_global_storage(il,reloc.target)?.tls {
                     return Err(invalid("unsupported data relocation to TLS object"));
                 }
-                relocations.push((start,reloc.target,reloc.addend));
+                relocations.push(ScalarRelocation {
+                    offset:start,
+                    target:ScalarRelocationTarget::Symbol(reloc.target),
+                    addend:reloc.addend,
+                });
             }
-            validate_aggregate_relocations(&mut relocations,storage_bytes)?;
             if storage.tls {
                 return Err(invalid("unsupported aggregate relocation in TLS object"));
             }
+        }
+        if let Some(records)=literals.relocations.get(&id) {
+            if scalar.is_some() || !storage.explicit_initializer {
+                return Err(invalid("unsupported static literal pointer relocation"));
+            }
+            if storage.tls {
+                return Err(invalid("unsupported static literal relocation in TLS object"));
+            }
+            relocations.reserve(records.len());
+            for reloc in records {
+                let start=usize::try_from(reloc.offset)
+                    .map_err(|_|invalid("literal relocation offset out of range"))?;
+                relocations.push(ScalarRelocation {
+                    offset:start,
+                    target:ScalarRelocationTarget::Literal(reloc.literal_id),
+                    addend:reloc.addend,
+                });
+            }
+        }
+        if !relocations.is_empty() {
+            super::validate_pointer_relocation_ranges(
+                &mut relocations,storage_bytes,|relocation|relocation.offset)?;
         }
         result.push(ScalarGlobal {
             symbol:id,name,ty,access,linkage,tls:storage.tls,initializer,relocations,storage_bytes,alignment
         });
     }
-    Ok(result)
+    let mut literal_ids=Vec::new();
+    for global in &result {
+        for relocation in &global.relocations {
+            if let ScalarRelocationTarget::Literal(id)=relocation.target {
+                literal_ids.push(id);
+            }
+        }
+    }
+    literal_ids.sort_unstable();
+    literal_ids.dedup();
+    let mut literal_objects=Vec::with_capacity(literal_ids.len());
+    for id in literal_ids {
+        let object=literals.objects.get(&id)
+            .ok_or_else(||invalid("missing checked static literal object"))?;
+        literal_objects.push(ScalarLiteral { id, bytes:object.bytes.clone() });
+    }
+    Ok((result,literal_objects))
 }
 #[cfg(test)]
 fn emit_routines(functions: &[Routine]) -> Result<Vec<u8>, CodegenError> {
-    emit_routines_with_globals(functions,&[],&[])
+    emit_routines_with_globals(functions,&[],&[],&[])
 }
 fn emit_routines_with_globals(
-    functions: &[Routine], globals: &[ScalarGlobal], calls: &[CallDeclaration],
+    functions: &[Routine], globals: &[ScalarGlobal], literals: &[ScalarLiteral],
+    calls: &[CallDeclaration],
 ) -> Result<Vec<u8>, CodegenError> {
     let mut flags = settings::builder();
     flags.set("opt_level","speed").map_err(|e| CodegenError::Backend(e.to_string()))?;
@@ -6302,6 +6367,23 @@ fn emit_routines_with_globals(
     let builder = ObjectBuilder::new(isa,"edgcpp",cranelift_module::default_libcall_names())
         .map_err(|e| CodegenError::Backend(e.to_string()))?;
     let mut module = ObjectModule::new(builder);
+    // Immutable EDG string-literal objects own exact source bytes in
+    // read-only data; global pointer slots reference them by literal identity.
+    let mut literal_ids = HashMap::new();
+    for literal in literals {
+        if literal.bytes.is_empty() || literal.bytes.last() != Some(&0) ||
+            literal_ids.contains_key(&literal.id) {
+            return Err(invalid("invalid or duplicate scalar literal object"));
+        }
+        let id = module.declare_anonymous_data(false, false)
+            .map_err(|e| CodegenError::Backend(e.to_string()))?;
+        let mut data = cranelift_module::DataDescription::new();
+        data.set_align(1);
+        data.define(literal.bytes.clone().into_boxed_slice());
+        module.define_data(id, &data)
+            .map_err(|e| CodegenError::Backend(e.to_string()))?;
+        literal_ids.insert(literal.id, id);
+    }
     // Declare every global before defining any initializer, since data
     // relocations may reference a later-defined variable.
     let mut declared = HashMap::new();
@@ -6322,14 +6404,18 @@ fn emit_routines_with_globals(
         } else {
             data.define_zeroinit(g.storage_bytes);
         }
-        for &(offset,target,addend) in &g.relocations {
-            if offset>u32::MAX as usize {
+        for relocation in &g.relocations {
+            if relocation.offset>u32::MAX as usize {
                 return Err(invalid("aggregate relocation offset exceeds ELF bound"));
             }
-            let target_id=declared.get(&target)
-                .ok_or_else(||invalid("aggregate relocation target not declared"))?.0;
+            let target_id=match relocation.target {
+                ScalarRelocationTarget::Symbol(target)=>declared.get(&target)
+                    .ok_or_else(||invalid("aggregate relocation target not declared"))?.0,
+                ScalarRelocationTarget::Literal(id)=>*literal_ids.get(&id)
+                    .ok_or_else(||invalid("literal relocation target not declared"))?,
+            };
             let global=module.declare_data_in_data(target_id,&mut data);
-            data.write_data_addr(offset as u32,global,addend);
+            data.write_data_addr(relocation.offset as u32,global,relocation.addend);
         }
         module.define_data(id,&data)
             .map_err(|e| CodegenError::Backend(e.to_string()))?;
@@ -6575,8 +6661,8 @@ pub(super) fn emit_edg_cfg_object(il: &Il) -> Result<Vec<u8>, CodegenError> {
     let catalog: HashMap<crate::SymbolId,CallDeclaration> = calls.iter()
         .map(|decl| (decl.symbol, decl.clone())).collect();
     let routines = compile_il(il,&catalog)?;
-    let globals = compile_globals(il)?;
-    emit_routines_with_globals(&routines,&globals,&calls)
+    let (globals,literals) = compile_globals(il)?;
+    emit_routines_with_globals(&routines,&globals,&literals,&calls)
 }
 #[cfg(test)]
 mod tests {
@@ -6596,7 +6682,7 @@ mod tests {
         let compiled=crate::compile(&["edgcpfe","--c11",source.to_str().unwrap()]).unwrap();
         assert_eq!(compiled.status,0);
         assert_eq!(compiled.il.cpp_language,Some(false));
-        let globals=compile_globals(&compiled.il).unwrap();
+        let (globals,_)=compile_globals(&compiled.il).unwrap();
         assert_eq!(globals.len(),256);
         for g in &globals {
             let (name,scalar)=global_value_type(&compiled.il,g.symbol).unwrap();
@@ -8165,7 +8251,7 @@ mod audit_call_argument_abi_tests {
         routines.push(wrapper("audit_call_bool_indirect",2,Expr::CallIndirect(
             Box::new(Expr::Parameter(1)),call_abi(integer(8,false,true)),
             vec![Expr::Parameter(0)])));
-        emit_routines_with_globals(&routines,&[],&calls)
+        emit_routines_with_globals(&routines,&[],&[],&calls)
             .expect("x86 SysV scalar ABI call object")
     }
     const C_SINKS:&str=r#"

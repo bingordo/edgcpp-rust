@@ -2153,22 +2153,42 @@ static bool native_string_image(a_constant_ptr literal, uint64_t extent,
   return true;
 }
 
-static bool native_static_literal_image(a_constant_ptr literal,
-                                        std::string &encoded) {
+// Validate EDG's complete fixed-width byte-array representation of a
+// string constant without materializing its hex image. The array extent
+// and canonical element type come only from the original native type.
+static bool native_static_literal_type(a_constant_ptr literal,
+                                       a_type_ptr &array,
+                                       a_type_ptr &element) {
+  array=nullptr;
+  element=nullptr;
   if (literal == nullptr || literal->kind != ck_string ||
       literal->variant.string.value == nullptr) return false;
-  a_type_ptr type=object_initializer_type(literal->type);
-  if (type == nullptr || type->kind != tk_array || type->incomplete ||
-      type->variant.array.is_variable_size_array ||
-      type->variant.array.is_template_dependent_size_array ||
-      !native_image_size_fits(type->size))
+  array=object_initializer_type(literal->type);
+  if (array == nullptr || array->kind != tk_array || array->incomplete ||
+      array->variant.array.is_variable_size_array ||
+      array->variant.array.is_template_dependent_size_array ||
+      !native_image_size_fits(array->size))
     return false;
-  a_type_ptr element=object_initializer_type(type->variant.array.element_type);
+  element=object_initializer_type(array->variant.array.element_type);
   if (element == nullptr || element->kind != tk_integer ||
       element->size != 1 ||
-      type->variant.array.variant.number_of_elements != type->size)
+      array->variant.array.variant.number_of_elements != array->size)
     return false;
-  return native_string_image(literal,type->size,encoded);
+  const size_t bytes=static_cast<size_t>(array->size);
+  const auto n=literal->variant.string.length;
+  if (n > bytes) return false;
+  const auto *data = reinterpret_cast<const unsigned char *>(
+      literal->variant.string.value);
+  if (n == bytes && data[bytes-1] != 0) return false;
+  return true;
+}
+
+static bool native_static_literal_image(a_constant_ptr literal,
+                                        std::string &encoded) {
+  a_type_ptr array=nullptr;
+  a_type_ptr element=nullptr;
+  if (!native_static_literal_type(literal,array,element)) return false;
+  return native_string_image(literal,array->size,encoded);
 }
 
 static bool native_expression_string_image(an_expr_node_ptr node,
@@ -2406,7 +2426,8 @@ static bool write_initializer_leaf(a_constant_ptr value,a_type_ptr type,
          address.kind!=abk_variable) ||
         address.is_object_reflection ||
         ((explicit_pointer_to_word || address.kind!=abk_variable) &&
-         (address.one_past_the_end || address.subobject_path != nullptr)))
+         address.kind!=abk_constant &&
+         (address.subobject_path != nullptr || address.one_past_the_end)))
       return false;
     a_variable_ptr variable=nullptr;
     a_constant_ptr literal=nullptr;
@@ -2431,10 +2452,34 @@ static bool write_initializer_leaf(a_constant_ptr value,a_type_ptr type,
             variable->is_gnu_alias)
           return false;
       }
-    } else if (address.kind==abk_constant && address.offset==0) {
+    } else if (address.kind==abk_constant) {
       literal=address.variant.constant;
-      std::string witness;
-      if (!native_static_literal_image(literal,witness)) return false;
+      a_type_ptr array=nullptr;
+      a_type_ptr element=nullptr;
+      if (!native_static_literal_type(literal,array,element)) return false;
+      const a_type_ptr pointer_type=type->kind==tk_pointer ? type :
+          (explicit_pointer_to_word ? orig_type : nullptr);
+      if (pointer_type==nullptr || pointer_type->kind!=tk_pointer ||
+          pointer_type->size!=8) return false;
+      const a_type_ptr pointee=object_initializer_type(
+          pointer_type->variant.pointer.type);
+      if (pointee==nullptr || pointee!=element) return false;
+      // EDG folds byte-array pointer arithmetic into one exact numeric
+      // offset entry whose element count matches the byte offset. Reject
+      // arbitrary field/base class paths, extra entries, or mismatched
+      // offset metadata while admitting that proven literal subobject.
+      const a_subobject_path_ptr path=address.subobject_path;
+      if (path != nullptr &&
+          (path->next != nullptr || !path->is_offset ||
+           path->is_base_class ||
+           path->variant.ptr_offset != address.offset))
+        return false;
+      if (path == nullptr && address.offset != 0) return false;
+      if (address.offset<0) return false;
+      const uint64_t literal_offset=static_cast<uint64_t>(address.offset);
+      if (literal_offset>array->size ||
+          (address.one_past_the_end && literal_offset != array->size))
+        return false;
     } else if (address.kind==abk_routine && address.offset==0) {
       routine=address.variant.routine;
       // Retain exactly the EDG function identity and its routine type.

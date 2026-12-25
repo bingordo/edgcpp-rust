@@ -822,6 +822,155 @@ fn canonical_abi_type(il: &Il, mut ty: crate::TypeId) -> Result<crate::TypeId, C
     Err(CodegenError::InvalidFunction("cyclic EDG typeref".into()))
 }
 
+/// Source-owned immutable EDG string-literal objects and bounded pointer
+/// relocations into them, indexed by original constant identity.
+pub(super) struct CheckedStaticLiterals<'a> {
+    pub objects: std::collections::HashMap<u32, &'a crate::GlobalLiteralObject>,
+    pub relocations: std::collections::HashMap<
+        crate::SymbolId, Vec<&'a crate::GlobalLiteralRelocation>,
+    >,
+}
+
+/// Validate exact byte images, canonical narrow array types and bounded
+/// relocation addends without guessing bytes or pointer identities.
+pub(super) fn checked_static_literals<'a>(il: &'a Il)
+    -> Result<CheckedStaticLiterals<'a>, CodegenError>
+{
+    if il.global_literal_objects.is_empty() &&
+        il.global_literal_relocations.is_empty() {
+        return Ok(CheckedStaticLiterals {
+            objects: std::collections::HashMap::new(),
+            relocations: std::collections::HashMap::new(),
+        });
+    }
+    let invalid = |message: &str| CodegenError::InvalidFunction(message.to_owned());
+    let mut types = std::collections::HashMap::with_capacity(il.types.len());
+    for definition in &il.types {
+        types.entry(definition.id).or_insert(definition);
+    }
+    let mut integers = std::collections::HashMap::with_capacity(il.c_integer_types.len());
+    for integer in &il.c_integer_types {
+        integers.entry(integer.id).or_insert(integer);
+    }
+    let mut layouts: std::collections::HashMap<
+        crate::TypeId, Option<&crate::TypeObjectSize>,
+    > = std::collections::HashMap::with_capacity(il.type_object_sizes.len());
+    for layout in &il.type_object_sizes {
+        layouts.entry(layout.owner)
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(layout));
+    }
+    let mut bounds: std::collections::HashMap<
+        crate::TypeId, Option<&crate::ArrayBound>,
+    > = std::collections::HashMap::with_capacity(il.array_bounds.len());
+    for bound in &il.array_bounds {
+        bounds.entry(bound.array)
+            .and_modify(|entry| *entry = None)
+            .or_insert(Some(bound));
+    }
+    let canonical = |mut ty: crate::TypeId| -> Result<crate::TypeId, CodegenError> {
+        for _ in 0..=il.types.len() {
+            let definition = *types.get(&ty).ok_or_else(|| {
+                CodegenError::InvalidFunction(format!("missing EDG type {}", ty.0))
+            })?;
+            if semantic(4, definition.kind) != 3 { return Ok(ty); }
+            if definition.related_role != Some(4) {
+                return Err(CodegenError::InvalidFunction(format!(
+                    "malformed EDG typeref {}", ty.0
+                )));
+            }
+            ty = definition.related.ok_or_else(|| {
+                CodegenError::InvalidFunction(format!("unresolved EDG typeref {}", ty.0))
+            })?;
+        }
+        Err(CodegenError::InvalidFunction("cyclic EDG typeref".into()))
+    };
+    let mut objects = std::collections::HashMap::new();
+    for object in &il.global_literal_objects {
+        if object.id == 0 || object.bytes.is_empty() ||
+            object.bytes.last() != Some(&0) ||
+            objects.insert(object.id, object).is_some() {
+            return Err(invalid("invalid or duplicate static literal object"));
+        }
+        let array = canonical(object.ty)?;
+        let def = *types.get(&array)
+            .ok_or_else(|| invalid("static literal object misses array type"))?;
+        if semantic(4, def.kind) != 6 || def.related_role != Some(2) {
+            return Err(invalid("static literal object type is not a byte array"));
+        }
+        let raw_element = def.related
+            .ok_or_else(|| invalid("static literal array lacks element relation"))?;
+        let element = canonical(raw_element)?;
+        let element_def = *types.get(&element)
+            .ok_or_else(|| invalid("static literal array element type missing"))?;
+        let integer = *integers.get(&element)
+            .ok_or_else(|| invalid("static literal array element is not an integer"))?;
+        if semantic(4, element_def.kind) != 1 || integer.bits != 8 || integer.is_bool {
+            return Err(invalid("static literal object is not a narrow byte array"));
+        }
+        let byte_len = u64::try_from(object.bytes.len())
+            .map_err(|_| invalid("static literal object extent overflow"))?;
+        let layout = layouts.get(&array).copied().flatten()
+            .ok_or_else(|| invalid("static literal array lacks unique native layout"))?;
+        if layout.bytes != byte_len || layout.alignment != 1 {
+            return Err(invalid("static literal array layout mismatch"));
+        }
+        let bound = bounds.get(&array).copied().flatten()
+            .ok_or_else(|| invalid("static literal array lacks unique fixed bound"))?;
+        if bound.elements != byte_len {
+            return Err(invalid("static literal array bound mismatch"));
+        }
+    }
+    let mut relocations: std::collections::HashMap<
+        crate::SymbolId, Vec<&'a crate::GlobalLiteralRelocation>,
+    > = std::collections::HashMap::new();
+    for relocation in &il.global_literal_relocations {
+        if relocation.symbol.0 == 0 || relocation.literal_id == 0 {
+            return Err(invalid("literal relocation misses owner or source literal"));
+        }
+        let literal = objects.get(&relocation.literal_id)
+            .ok_or_else(|| invalid("literal relocation references missing literal object"))?;
+        let literal_len = u64::try_from(literal.bytes.len())
+            .map_err(|_| invalid("static literal object extent overflow"))?;
+        let addend = u64::try_from(relocation.addend)
+            .map_err(|_| invalid("literal relocation addend is negative"))?;
+        if addend > literal_len {
+            return Err(invalid("literal relocation addend exceeds literal extent"));
+        }
+        usize::try_from(relocation.offset)
+            .map_err(|_| invalid("literal relocation offset out of range"))?;
+        if relocation.offset.checked_add(8).is_none() {
+            return Err(invalid("literal relocation offset out of range"));
+        }
+        relocations.entry(relocation.symbol).or_default().push(relocation);
+    }
+    Ok(CheckedStaticLiterals { objects, relocations })
+}
+
+/// Eight-byte data relocations must retain disjoint occupied ranges and
+/// respect their owner's exact native object extent. Offsets are sorted
+/// once in place before passing them to the ELF backend.
+pub(super) fn validate_pointer_relocation_ranges<T>(
+    relocations: &mut [T], storage_bytes: usize,
+    mut offset: impl FnMut(&T) -> usize,
+) -> Result<(), CodegenError> {
+    relocations.sort_unstable_by_key(|relocation| offset(relocation));
+    let mut previous_end = 0usize;
+    for relocation in relocations.iter() {
+        let start = offset(relocation);
+        let end = start.checked_add(8).ok_or_else(|| {
+            CodegenError::InvalidFunction(
+                "aggregate relocation offset out of range".to_owned())
+        })?;
+        if start < previous_end || end > storage_bytes {
+            return Err(CodegenError::InvalidFunction(
+                "unsupported/overlapping aggregate pointer relocation".to_owned()));
+        }
+        previous_end = end;
+    }
+    Ok(())
+}
+
 /// The CFG backend uses exact EDG integer metadata to select C ABI widths.
 /// Until full C promotions and conversions are lowered, mixed-width/unsigned
 /// arithmetic is NOT accepted. Pure return of a literal or parameter is safe.
