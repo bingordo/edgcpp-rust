@@ -5495,6 +5495,12 @@ extern "C" unsigned edgcpp_codegen_kind(unsigned category, unsigned value)
     if (value == static_cast<unsigned>(enk_field)) return 5;
     // Named C routine designators are values (function addresses), not data.
     if (value == static_cast<unsigned>(enk_routine)) return 6;
+    // Retained size/alignment operators share one variant-record family
+    // (category 9, family 4) but are three distinct operations: consumers
+    // must not guess which layout quantity a retained node denotes.
+    if (value == static_cast<unsigned>(enk_sizeof)) return 7;
+    if (value == static_cast<unsigned>(enk_datasizeof)) return 8;
+    if (value == static_cast<unsigned>(enk_alignof)) return 9;
   } else if (category == 3) {
     if (value == static_cast<unsigned>(eok_add)) return 1;
     if (value == static_cast<unsigned>(eok_subtract)) return 2;
