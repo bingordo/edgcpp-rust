@@ -1468,6 +1468,38 @@ jobs:
             test ! -e m12_bad_field.o
           )
 
+      - name: M12 bitfield layout barriers and volatile access GCC differential
+        working-directory: edgcpp-rust
+        env:
+          EDGCPP_SOURCE_DIR: ${{ github.workspace }}/edgcpp
+          EDGCPP_COMPILE_COMMANDS: ${{ github.workspace }}/edgcpp/build/gcc-release/compile_commands.json
+          EDGCPP_LIB_DIR: ${{ github.workspace }}/edgcpp/build/gcc-release/lib
+          EDGCPP_EDG_REVISION: ${{ env.EDG_SOURCE_SHA }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --features codegen --example codegen
+          cp tests/fixtures/m12_bitfield_oracle.c ../edgcpp/build/gcc-release/
+          cp tests/fixtures/m12_bitfield_oracle_driver.c ../edgcpp/build/gcc-release/
+          (
+            cd ../edgcpp/build/gcc-release
+            source environment.sh
+            ../../../edgcpp-rust/target/debug/examples/codegen edg_m12_bitfields.o --c11 m12_bitfield_oracle.c
+            objdump -dr edg_m12_bitfields.o > m12_bitfields_disasm.txt
+            grep -Eiq '(mfence|xchg|xadd|cmpxchg)' m12_bitfields_disasm.txt
+            gcc -std=c11 -O2 -Wall -Wextra -Werror m12_bitfield_oracle.c m12_bitfield_oracle_driver.c -o gcc_m12_bitfields
+            gcc -std=c11 -O2 -Wall -Wextra -Werror edg_m12_bitfields.o m12_bitfield_oracle_driver.c -o cranelift_m12_bitfields
+            baseline=$(./gcc_m12_bitfields)
+            generated=$(./cranelift_m12_bitfields)
+            if [ "$baseline" != "$generated" ]; then
+              echo "M12 bitfield layout/volatile mismatch"
+              printf 'GCC: %s\n' "$baseline"
+              printf 'EDG: %s\n' "$generated"
+              exit 1
+            fi
+            echo "M12 bitfield layout barriers and volatile access differential passed"
+          )
+
       - name: M12 qualified scalar C11 native GCC differential
         working-directory: edgcpp-rust
         env:
@@ -1499,11 +1531,11 @@ jobs:
             grep -E 'atomic pointer globals need typed pointer RMW semantics|unsupported EDG operation' m12_rejected.log
             test ! -e m12_rejected.o
             rm -f m12_rejected.o m12_rejected.log
-            if ../../../edgcpp-rust/target/debug/examples/codegen m12_rejected.o --c11 m12_unsupported_indirect.c >m12_rejected.log 2>&1; then
-              echo "Unsupported volatile bitfield access silently accepted"
+            if ../../../edgcpp-rust/target/debug/examples/codegen m12_rejected.o --c11 --gcc m12_unsupported_indirect.c >m12_rejected.log 2>&1; then
+              echo "Unsupported packed volatile bitfield access silently accepted"
               exit 1
             fi
-            grep -E 'qualified bitfield RMW unsupported|qualified/reference aggregate field unsupported|unsupported EDG operation|unsupported record/union' m12_rejected.log
+            grep -E 'volatile bitfield storage unit is not naturally aligned|atomic bitfield access unsupported|qualified bitfield RMW unsupported|unsupported EDG operation|unsupported record/union' m12_rejected.log
             test ! -e m12_rejected.o
           )
 

@@ -2254,6 +2254,9 @@ static bool resolve_designated_value(
       }
       if (!found) return false;
       if (selected->is_bit_field) {
+        // Unnamed bit-fields, including zero-width layout barriers, are not
+        // initializable C members. Never pack an explicit value into padding.
+        if (source_name(selected->source_corresp)==nullptr) return false;
         current=current->next;
         if (!pack_constant_bitfield(current,selected,offset,bytes))
           return false;
@@ -2527,6 +2530,17 @@ static bool constant_initializer_image(
     case phase::record_items: {
       auto current=work.current;
       if (current==nullptr) {work.step=phase::leave;break;}
+      // C positional and normalized designated initializer entries skip
+      // unnamed bit-fields (both padding fields and zero-width barriers).
+      // They are layout-only members and must never consume an initializer.
+      while (work.field!=nullptr && work.field->is_bit_field &&
+             (work.field->bit_size==0 ||
+              source_name(work.field->source_corresp)==nullptr)) {
+        work.field=work.field->next;
+      }
+      if (work.field==nullptr) {
+        if (current->kind!=ck_designator) return false;
+      }
       image_value child{nullptr,nullptr,0};
       if (current->kind==ck_designator) {
         if (current->variant.designator.is_generic ||

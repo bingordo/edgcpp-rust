@@ -826,11 +826,12 @@ verification route, not a separate compiler implementation.
 2. General nonconstant aggregate initializer trees and source-order
    evaluation in cases where EDG does not already lower them into supported
    executable statements. Add negative controls and dynamic-call cases.
-3. **Bitfield remaining cases:** anonymous/zero-width layout barriers,
-   overlong or exotic packed bitfields, bitfields crossing a supported
-   eight-byte access window, volatile/atomic bitfields and nonstandard
-   integer/boolean types. These remain guarded and are *not* solved by
-   the named integer-bitfield subset.
+3. **Bitfield remaining cases:** anonymous/zero-width layout barriers and
+   naturally aligned volatile bitfield storage-unit access are implemented
+   under issue #465. Overlong or exotic packed bitfields, bitfields crossing
+   a supported eight-byte access window, packed/misaligned volatile
+   bitfields, atomic/boolean bitfields and nonstandard integer types remain
+   guarded and fail closed.
 4. Remaining initializer relocation categories (function addresses, TLS,
    aggregate locals, pointer constants other than supported data variables),
    plus flexible members, packed/overaligned layouts, qualifiers,
