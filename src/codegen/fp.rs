@@ -4278,6 +4278,9 @@ pub(super) fn maybe_emit_edg_float_object(il:&Il)
     if definitions.is_empty() {return Ok(None);}
     let graph=crate::graph::Graph::from_il(il)
         .map_err(|e|reject(format!("invalid EDG graph: {e:?}")))?;
+    if !graph.supplemental_execution_admitted() {
+        return Err(reject("detached statement-expression execution is unsupported"));
+    }
     // Group source-owned metadata once per module, not once per routine.
     let mut parameters_by_routine=HashMap::<_,Vec<_>>::new();
     for p in &il.function_parameters {

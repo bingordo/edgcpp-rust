@@ -5612,6 +5612,12 @@ pub fn collect_file_init_identity_associations(
 }
 
 fn validate_complete_native_snapshot(il:&Il) -> Result<(),Error> {
+    validate_complete_native_snapshot_inner(il,false)
+}
+fn validate_executable_native_snapshot(il:&Il) -> Result<(),Error> {
+    validate_complete_native_snapshot_inner(il,true)
+}
+fn validate_complete_native_snapshot_inner(il:&Il, executable_supplemental:bool) -> Result<(),Error> {
     if il.cpp_language.is_none() ||
        validate_native_c_language_separation(il).is_err() ||
        validate_native_global_materialization_coverage(il).is_err() ||
@@ -5644,14 +5650,17 @@ fn validate_complete_native_snapshot(il:&Il) -> Result<(),Error> {
        validate_ctor_constant_trees(il).is_err() ||
        validate_dynamic_init_identities(il).is_err() ||
        validate_initializer_exec_trees(il).is_err() ||
-       validate_supplemental_block_graph(il).is_err() ||
        validate_file_init_identities(il).is_err() ||
        validate_native_constructor_initializer_lists(il).is_err() ||
        validate_native_lifetime_destruction_counts(il).is_err() ||
        validate_native_lifetime_child_counts(il).is_err() ||
        validate_native_lifetime_scope_owners(il).is_err() ||
-       validate_native_function_declaration_counts(il).is_err() ||
-       graph::Graph::from_il(il).is_err() {
+       validate_native_function_declaration_counts(il).is_err() {
+        return Err(Error::MalformedCallback);
+    }
+    let graph = graph::Graph::from_il(il)
+        .map_err(|_| Error::MalformedCallback)?;
+    if executable_supplemental && !graph.supplemental_execution_admitted() {
         return Err(Error::MalformedCallback);
     }
     Ok(())
@@ -5666,20 +5675,16 @@ fn validate_complete_native_snapshot(il:&Il) -> Result<(),Error> {
 /// The caller must ensure that the EDG target configuration and input paths
 /// are appropriate for the selected EDG command-line options.
 pub fn compile<S: AsRef<str>>(args: &[S]) -> Result<Compilation, Error> {
-    let result=compile_structural(args)?;
-    // Existing consumers have no detached block lowering contract. Never
-    // make a supplemental block silently executable by dropping its effects.
-    if !result.il.native_supplemental_block_nodes.is_empty() {
-        return Err(Error::MalformedCallback);
-    }
-    Ok(result)
+    // Accept supplemental statement-expression blocks only when they are
+    // verified source-owned by executable ordinary statement/control trees.
+    invoke(args, None, false, true)
 }
 
 /// Opt in to a structural snapshot containing detached supplemental blocks.
 /// This is NOT a code-generation admission API; callers must reject or
 /// explicitly implement every detached block before executing the IL.
 pub fn compile_structural<S: AsRef<str>>(args:&[S])->Result<Compilation,Error> {
-    invoke(args, None, false)
+    invoke(args, None, false, false)
 }
 
 /// An actual input file observed by EDG, not a #line alias.
@@ -5715,9 +5720,8 @@ unsafe extern "C" fn collect_dependency(context: *mut c_void, path: *const c_cha
 pub fn compile_with_dependencies<S: AsRef<str>>(args: &[S])
     -> Result<(Compilation, Vec<Dependency>), Error> {
     let mut deps = Dependencies::default();
-    let result = invoke(args, Some(&mut deps), false)?;
-    if deps.invalid || (result.status == 0 && deps.files.is_empty())
-        || !result.il.native_supplemental_block_nodes.is_empty() {
+    let result = invoke(args, Some(&mut deps), false, true)?;
+    if deps.invalid || (result.status == 0 && deps.files.is_empty()) {
         return Err(Error::MalformedCallback);
     }
     Ok((result, deps.files))
@@ -5730,11 +5734,12 @@ pub fn preprocess<S: AsRef<str>>(args: &[S]) -> Result<i32, Error> {
     if !args.iter().any(|a| matches!(a.as_ref(), "-E" | "--preprocess")) {
         return Err(Error::MalformedCallback);
     }
-    Ok(invoke(args, None, true)?.status)
+    Ok(invoke(args, None, true, false)?.status)
 }
 
 fn invoke<S: AsRef<str>>(args: &[S], dependencies: Option<&mut Dependencies>,
-                         preprocessing_only: bool) -> Result<Compilation, Error> {
+                         preprocessing_only: bool,
+                         executable_supplemental: bool) -> Result<Compilation, Error> {
     let _lock = COMPILER_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     if args.is_empty() { return Err(Error::EmptyArguments); }
     if args.len() > c_int::MAX as usize {
@@ -5768,6 +5773,8 @@ fn invoke<S: AsRef<str>>(args: &[S], dependencies: Option<&mut Dependencies>,
             if collector.il.cpp_language.is_some() {
                 return Err(Error::MalformedCallback);
             }
+        } else if executable_supplemental {
+            validate_executable_native_snapshot(&collector.il)?;
         } else {
             validate_complete_native_snapshot(&collector.il)?;
         }

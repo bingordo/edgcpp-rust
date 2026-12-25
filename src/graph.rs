@@ -203,6 +203,7 @@ pub enum GraphError {
     InvalidCallOperandPath { function: String, statement: String, path: String },
     InvalidExpressionOperandPath { function: String, statement: String, path: String },
     InvalidImplicitPointerCast { function: String, statement: String, path: String },
+    InvalidSupplementalBlock,
 }
 
 /// A dense-ID graph retaining EDG's native kinds and the original paths.
@@ -273,6 +274,7 @@ pub struct Graph {
     // Dense ExpressionId -> call record index. Avoid O(expressions * calls)
     // string-path scans during source expression lowering.
     call_index_by_expression: Vec<Option<usize>>,
+    supplement_execution_rejected: bool,
 }
 
 /// Borrowed expression captured within a function body.
@@ -1262,6 +1264,8 @@ impl Graph {
     }
 
     pub fn from_il(il: &Il) -> Result<Self, GraphError> {
+        crate::validate_supplemental_block_graph(il)
+            .map_err(|_| GraphError::InvalidSupplementalBlock)?;
         let mut graph = Self::default();
         for (index, expr) in il.control_expressions.iter().enumerate() {
             graph.control_expr_by_statement
@@ -2652,7 +2656,17 @@ impl Graph {
             }
             graph.expression_sources.push(record.clone());
         }
+        if !il.native_supplemental_block_nodes.is_empty() {
+            graph.supplement_execution_rejected =
+                !supplemental_blocks_reconcile(il, &graph, &smap, &emap);
+        }
         Ok(graph)
+    }
+    /// Whether all retained supplemental statement-expression blocks are
+    /// source-owned by executable ordinary statement/control occurrences and
+    /// match those blocks without differing semantics.
+    pub(crate) fn supplemental_execution_admitted(&self) -> bool {
+        !self.supplement_execution_rejected
     }
     /// Branch/label record belonging to a statement, if present.
     pub fn statement_label(&self, statement: StatementId) -> Option<&StatementLabel> {
@@ -3949,6 +3963,425 @@ impl Graph {
     pub fn expression(&self, id: ExpressionId) -> Option<&ExpressionNode> {
         self.expressions.get(id.0)
     }
+}
+struct SupplementalOwnerMapping {
+    function: String,
+    occurrence_statement: String,
+    occurrence_role: Option<u32>,
+    expression_statement: String,
+    expression_path: String,
+}
+
+fn supplemental_owner_mapping(
+    owner: &crate::NativeSupplementalBlockOwner,
+    graph: &Graph,
+) -> Option<SupplementalOwnerMapping> {
+    let o = &owner.initializer;
+    let function = graph.routine_function_by_id.get(&o.symbol)?.clone();
+    if o.nested.is_some() {
+        return None;
+    }
+    if owner.from_exec {
+        if o.context != 1 || o.expression.is_some() || o.position != 0 {
+            return None;
+        }
+        let statement = o.statement.clone()?;
+        if owner.expression_path.is_empty() {
+            return None;
+        }
+        Some(SupplementalOwnerMapping {
+            function,
+            occurrence_statement: statement.clone(),
+            occurrence_role: None,
+            expression_statement: statement,
+            expression_path: owner.expression_path.clone(),
+        })
+    } else {
+        if o.context != 4 || o.statement.is_none() || o.expression.is_none() {
+            return None;
+        }
+        if o.expression.as_deref() != Some(owner.expression_path.as_str()) {
+            return None;
+        }
+        let statement = o.statement.clone()?;
+        let role = match o.position {
+            1 => 1,
+            4 => 4,
+            _ => return None,
+        };
+        let expression_statement = if role == 1 {
+            format!("{statement}.increment.0")
+        } else {
+            statement.clone()
+        };
+        Some(SupplementalOwnerMapping {
+            function,
+            occurrence_statement: statement,
+            occurrence_role: Some(role),
+            expression_statement,
+            expression_path: owner.expression_path.clone(),
+        })
+    }
+}
+
+struct SupplementalReconcile<'a> {
+    il: &'a Il,
+    graph: &'a Graph,
+    smap: &'a HashMap<(String, String), StatementId>,
+    nodes: HashMap<&'a str, &'a crate::NativeSupplementalBlockNode>,
+    visited: usize,
+}
+
+impl<'a> SupplementalReconcile<'a> {
+    fn get(&mut self, path: &str) -> Option<&'a crate::NativeSupplementalBlockNode> {
+        let node = *self.nodes.get(path)?;
+        self.visited += 1;
+        Some(node)
+    }
+
+    fn compare_expression(
+        &mut self,
+        supp_path: &str,
+        function: &str,
+        statement_path: &str,
+        expr_path: &str,
+        ordinary: ExpressionId,
+    ) -> bool {
+        let Some(node) = self.get(supp_path) else { return false; };
+        if node.category != 2 {
+            return false;
+        }
+        let Some(expr) = self.graph.expression(ordinary) else { return false; };
+        if expr.data.function != function
+            || expr.data.statement_path != statement_path
+            || expr.data.path != expr_path
+        {
+            return false;
+        }
+        if node.kind != expr.data.kind
+            || node.operator != expr.data.operator
+            || node.ty != expr.data.type_id
+            || node.symbol != expr.data.symbol_id
+        {
+            return false;
+        }
+        let integer_matches = match node.integer {
+            None => expr.data.constant_integer.is_none(),
+            Some(crate::NativeCtorConstantPayload::Signed(value)) =>
+                expr.data.constant_integer == Some(value),
+            Some(crate::NativeCtorConstantPayload::Unsigned(value)) =>
+                expr.data.constant_integer == Some(value as i64),
+        };
+        if !integer_matches {
+            return false;
+        }
+        let is_block = native_expression_kind(node.kind) == 4;
+        if node.flags != u32::from(is_block) || node.count != if is_block { 2 } else { 1 } {
+            return false;
+        }
+        let operands_path = format!("{supp_path}.0");
+        let Some(operands) = self.get(&operands_path) else { return false; };
+        let ordinary_operands = expr.operands.clone();
+        if operands.category != 0 || operands.edge != "operands"
+            || operands.count as usize != ordinary_operands.len()
+        {
+            return false;
+        }
+        for (index, &child) in ordinary_operands.iter().enumerate() {
+            let child_supp = format!("{operands_path}.{index}");
+            let child_expr_path = format!("{expr_path}.{index}");
+            if !self.compare_expression(
+                &child_supp, function, statement_path, &child_expr_path, child,
+            ) {
+                return false;
+            }
+        }
+        if is_block {
+            let embedded_path = format!("{supp_path}.1");
+            let Some(embedded) = self.get(&embedded_path) else { return false; };
+            if embedded.category != 0 || embedded.edge != "embedded" || embedded.count != 1 {
+                return false;
+            }
+            let root = format!("{embedded_path}.0");
+            let edge = format!("gnu{}", expr_path.replace('.', "_"));
+            let ordinary_root = format!("{statement_path}.{edge}.0");
+            if !self.compare_statement(&root, function, &ordinary_root) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn compare_statement(
+        &mut self,
+        supp_path: &str,
+        function: &str,
+        ordinary_path: &str,
+    ) -> bool {
+        let Some(node) = self.get(supp_path) else { return false; };
+        if node.category != 1 || node.count < 2 {
+            return false;
+        }
+        let key = (function.to_owned(), ordinary_path.to_owned());
+        let Some(&ordinary_id) = self.smap.get(&key) else { return false; };
+        let Some(ordinary) = self.graph.statement(ordinary_id) else { return false; };
+        if ordinary.data.function != function
+            || ordinary.data.path != ordinary_path
+            || node.kind != ordinary.data.kind
+        {
+            return false;
+        }
+        let statement_kind = native_statement_kind(ordinary.data.kind);
+        let child_count = node.count;
+        let mut primary_count = 0;
+        let mut has_initializer_root = false;
+        let mut initializer_nodes = 0;
+        for index in 0..child_count {
+            let child_path = format!("{supp_path}.{index}");
+            let Some(child) = self.get(&child_path) else { return false; };
+            if index == 0 {
+                if child.category != 0 || child.edge != "primary" || child.count > 1 {
+                    return false;
+                }
+                primary_count = child.count;
+                if child.count == 1 {
+                    let Some(expression) = self.graph.statement(ordinary_id)
+                        .and_then(|statement| statement.expression)
+                    else { return false; };
+                    if !self.compare_expression(
+                        &format!("{child_path}.0"), function, ordinary_path, "0", expression,
+                    ) {
+                        return false;
+                    }
+                }
+            } else if index == 1 {
+                if child.category != 0 || child.edge != "declarations" {
+                    return false;
+                }
+                if statement_kind == 4 {
+                    let declarations: Vec<_> = self.graph
+                        .declarations_at(function, ordinary_path).collect();
+                    if declarations.len() != child.count as usize {
+                        return false;
+                    }
+                    for (position, declaration) in declarations.into_iter().enumerate() {
+                        let declarator_path = format!("{child_path}.{position}");
+                        let Some(item) = self.get(&declarator_path) else { return false; };
+                        if item.category != 3
+                            || item.kind != 0
+                            || item.symbol != Some(declaration.symbol)
+                            || item.ty != Some(declaration.ty)
+                            || item.flags != 0
+                        {
+                            return false;
+                        }
+                    }
+                } else if child.count != 0 {
+                    return false;
+                }
+            } else if child.category == 4 && child.edge == "initializer" {
+                initializer_nodes += 1;
+                if initializer_nodes > 1 || child.kind == 0 || child.count != 1 {
+                    return false;
+                }
+                let Some(initialization) = self.il.statement_initializations.iter()
+                    .find(|init| init.function == function
+                        && init.statement_path == ordinary_path)
+                else { return false; };
+                if child.kind != initialization.kind
+                    || child.symbol != initialization.symbol
+                {
+                    return false;
+                }
+                match (child.symbol, child.ty) {
+                    (Some(symbol), Some(ty)) => {
+                        let Some(local) = self.il.local_variables.iter()
+                            .find(|local| local.symbol == symbol)
+                        else { return false; };
+                        if local.ty != ty {
+                            return false;
+                        }
+                    }
+                    (None, None) => {}
+                    _ => return false,
+                }
+                let roots_path = format!("{child_path}.0");
+                let Some(roots) = self.get(&roots_path) else { return false; };
+                if roots.category != 0 || roots.edge != "roots" || roots.count > 1 {
+                    return false;
+                }
+                if roots.count == 1 {
+                    let expression = self.graph.statement(ordinary_id)
+                        .and_then(|statement| statement.expression);
+                    let Some(expression) = expression else { return false; };
+                    if !self.compare_expression(
+                        &format!("{roots_path}.0"), function, ordinary_path, "0", expression,
+                    ) {
+                        return false;
+                    }
+                    has_initializer_root = true;
+                }
+            } else if child.category == 0 && child.edge == "increment" {
+                if child.count > 1 {
+                    return false;
+                }
+                let synthetic = format!("{ordinary_path}.increment.0");
+                if child.count == 1 {
+                    let Some(&synthetic_id) = self.smap.get(
+                        &(function.to_owned(), synthetic.clone())) else { return false; };
+                    let Some(expression) = self.graph.statement(synthetic_id)
+                        .and_then(|statement| statement.expression)
+                    else { return false; };
+                    if !self.compare_expression(
+                        &format!("{child_path}.0"), function, &synthetic, "0", expression,
+                    ) {
+                        return false;
+                    }
+                } else if self.smap.contains_key(&(function.to_owned(), synthetic)) {
+                    return false;
+                }
+            } else if child.category == 0 && is_statement_branch_edge(&child.edge) {
+                for position in 0..child.count {
+                    let branch_path = format!("{ordinary_path}.{}.{position}", child.edge);
+                    if !self.compare_statement(
+                        &format!("{child_path}.{position}"), function, &branch_path,
+                    ) {
+                        return false;
+                    }
+                }
+                let beyond = format!("{ordinary_path}.{}.{}", child.edge, child.count);
+                if self.smap.contains_key(&(function.to_owned(), beyond)) {
+                    return false;
+                }
+            } else if child.category == 0
+                && matches!(child.edge.as_str(), "vla-bound" | "range-test" | "range-increment")
+            {
+                // This backend does not retain these supplemental control edges
+                // with an ordinary statement-owned counterpart.
+                return false;
+            } else {
+                return false;
+            }
+        }
+        if primary_count == 0 && !has_initializer_root {
+            if self.graph.statement(ordinary_id)
+                .and_then(|statement| statement.expression).is_some()
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn is_statement_branch_edge(edge: &str) -> bool {
+    matches!(edge, "block" | "then" | "else" | "body" | "init" | "try")
+        || edge.starts_with("catch")
+}
+
+fn supplemental_block_lifetime_safe(
+    il: &Il,
+    graph: &Graph,
+    function: &str,
+    root_path: &str,
+) -> bool {
+    let prefix = format!("{root_path}.");
+    for identity in &il.native_dynamic_init_identities {
+        if identity.context != 1 {
+            continue;
+        }
+        if !identity.path.as_deref().is_some_and(|path|
+            path == root_path || path.starts_with(&prefix))
+        {
+            continue;
+        }
+        if identity.flags & (1 | 2 | 4) != 0 {
+            return false;
+        }
+    }
+    for lifetime in &il.initialization_lifetimes {
+        if lifetime.function == function
+            && (lifetime.statement_path == root_path
+                || lifetime.statement_path.starts_with(&prefix))
+            && (lifetime.lifetime.is_some() || lifetime.destructor.is_some())
+        {
+            return false;
+        }
+    }
+    if let Some(routine) = graph.routine_for_function(function) {
+        if il.lifetime_destructions.iter().any(|entry| entry.routine == routine) {
+            return false;
+        }
+    }
+    true
+}
+
+fn supplemental_blocks_reconcile(
+    il: &Il,
+    graph: &Graph,
+    smap: &HashMap<(String, String), StatementId>,
+    emap: &HashMap<(String, String, String), ExpressionId>,
+) -> bool {
+    let mut owners: HashMap<&crate::NativeSupplementalBlockOwner,
+        HashMap<&str, &crate::NativeSupplementalBlockNode>> = HashMap::new();
+    for node in &il.native_supplemental_block_nodes {
+        let entries = owners.entry(&node.owner).or_default();
+        if entries.insert(node.path.as_str(), node).is_some() {
+            return false;
+        }
+    }
+    for (owner, nodes) in owners {
+        let Some(mapping) = supplemental_owner_mapping(owner, graph) else {
+            return false;
+        };
+        if let Some(role) = mapping.occurrence_role {
+            let control = (mapping.function.clone(), mapping.occurrence_statement.clone(),
+                role, owner.expression_path.clone());
+            let Some(&index) = graph.control_expr_index.get(&control) else {
+                return false;
+            };
+            if native_expression_kind(graph.control_expressions[index].kind) != 4 {
+                return false;
+            }
+        }
+        let occurrence = (mapping.function.clone(), mapping.expression_statement.clone(),
+            mapping.expression_path.clone());
+        let Some(&expression_id) = emap.get(&occurrence) else {
+            return false;
+        };
+        if native_expression_kind(graph.expressions[expression_id.0].data.kind) != 4 {
+            return false;
+        }
+        let edge = format!("gnu{}", mapping.expression_path.replace('.', "_"));
+        let root_path = format!("{}.{}.0", mapping.expression_statement, edge);
+        if !smap.contains_key(&(mapping.function.clone(), root_path.clone())) {
+            return false;
+        }
+        if !supplemental_block_lifetime_safe(il, graph, &mapping.function, &root_path) {
+            return false;
+        }
+        let mut reconcile = SupplementalReconcile {
+            il,
+            graph,
+            smap,
+            nodes,
+            visited: 0,
+        };
+        let node_count = reconcile.nodes.len();
+        let Some(root) = reconcile.get("0") else { return false; };
+        if root.category != 0 || root.parent.is_some() || root.edge != "embedded"
+            || root.count != 1
+        {
+            return false;
+        }
+        if !reconcile.compare_statement("0.0", &mapping.function, &root_path) {
+            return false;
+        }
+        if reconcile.visited != node_count {
+            return false;
+        }
+    }
+    true
 }
 fn compare_tree_paths(a: &str, b: &str) -> std::cmp::Ordering {
     let mut left = a.split('.');
