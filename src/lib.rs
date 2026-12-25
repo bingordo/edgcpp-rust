@@ -428,7 +428,9 @@ pub struct TypeDef {
     pub related: Option<TypeId>,
 }
 
-/// The native, complete, non-enum scalar integer type of a C declaration.
+/// The native complete scalar integer category of a C/C++ type. Complete
+/// enums use EDG's final underlying integer kind and layout; bit-precise
+/// and unsupported extended integer sizes remain excluded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CIntegerType {
     pub id: TypeId,

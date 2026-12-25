@@ -1077,12 +1077,11 @@ static void emit_type_suffix(a_type_ptr type,uint32_t id,unsigned relation,uint3
 #endif
     if (signed_64) emit_record(43, {num(id)});
   }
-  // Capture scalar C ABI width/sign from EDG, rather than assuming host
-  // C++ integer layout or manually copying EDG private discriminants.
-  // Restrict to ordinary complete 8/16/32/64-bit integer types (no enums,
-  // bit-precise types, or unsupported extended integer sizes).
+  // Capture scalar C/C++ ABI width/sign from EDG, rather than assuming
+  // host integer layout or manually copying EDG private discriminants.
+  // Complete enums expose EDG's final underlying integer kind and size;
+  // bit-precise and unsupported extended integer sizes remain excluded.
   if (type->kind == tk_integer && !type->incomplete &&
-      !type->variant.integer.enum_type &&
       (type->size == 1 || type->size == 2 ||
        type->size == 4 || type->size == 8) &&
       type->variant.integer.int_kind != ik_bit_precise &&
@@ -1129,7 +1128,6 @@ static void emit_type_suffix(a_type_ptr type,uint32_t id,unsigned relation,uint3
   }
   bool native_integer_abi = false;
   if (type->kind == tk_integer && !type->incomplete &&
-      !type->variant.integer.enum_type &&
       (type->size == 1 || type->size == 2 ||
        type->size == 4 || type->size == 8) &&
       type->variant.integer.int_kind != ik_bit_precise &&
