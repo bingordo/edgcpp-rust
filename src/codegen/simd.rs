@@ -1342,6 +1342,26 @@ fn convert_value(ctx: &mut FnCtx<'_>, fb: &mut FunctionBuilder<'_>, value: SimdV
     }
 }
 
+fn convert_cast(ctx: &mut FnCtx<'_>, fb: &mut FunctionBuilder<'_>, id: ExpressionId,
+    value: SimdValue, target: &SimdType) -> Result<SimdValue, CodegenError>
+{
+    if let (SimdType::Vector(v), SimdValue::Vector { value: raw, ty }) = (target, &value) {
+        if ty.bytes == v.bytes && ty.lanes != v.lanes {
+            // An explicit GNU representation cast preserves the complete bit
+            // pattern even when the lane interpretation changes. Implicit
+            // assignment conversions marked by EDG stay rejected here.
+            if ctx.graph.implicit_vector_cast_source(id).is_some() {
+                return Err(reject("unsupported implicit vector conversion"));
+            }
+            let flags = MemFlags::new()
+                .with_endianness(cranelift_codegen::ir::Endianness::Little);
+            let converted = fb.ins().bitcast(v.cranelift, flags, *raw);
+            return Ok(SimdValue::Vector { value: converted, ty: *v });
+        }
+    }
+    convert_value(ctx, fb, value, target)
+}
+
 fn lvalue_address(ctx: &mut FnCtx<'_>, fb: &mut FunctionBuilder<'_>, id: ExpressionId)
     -> Result<LValue, CodegenError>
 {
@@ -2004,7 +2024,7 @@ fn lower_operation(ctx: &mut FnCtx<'_>, fb: &mut FunctionBuilder<'_>, id: Expres
             let value = lower_expr(ctx, fb, operands[0])?;
             let target = ctx.ts.classify(node.data.type_id
                 .ok_or_else(|| reject("cast lacks native result type"))?)?;
-            convert_value(ctx, fb, value, &target)
+            convert_cast(ctx, fb, id, value, &target)
         }
         17 => {
             if operands.len() != 1 {
@@ -3573,6 +3593,18 @@ mod tests {
         let mut bad_dest = g.clone();
         bad_dest.expressions[0].operands[1] = ExpressionId(1);
         assert!(plan_builtin(&il2, &bad_dest).is_err());
+        let mut il3 = vector_builtin_il();
+        variant_at(&mut il3, "0", raw_expr(11),
+            crate::NativeExpressionPayload::BuiltinOperation(raw_builtin(5)));
+        variant_at(&mut il3, "0.1", raw_expr(10),
+            crate::NativeExpressionPayload::TypeOperand(Some(TypeId(7))));
+        let lanes_mismatch = graph(vec![
+            node("0", raw_expr(11), TypeId(7), None, vec![1, 2]),
+            node("0.0", raw_expr(1), TypeId(3), Some(0), vec![]),
+            node("0.1", raw_expr(10), TypeId(4), None, vec![]),
+        ]);
+        assert!(plan_builtin(&il3, &lanes_mismatch).is_err(),
+            "__builtin_convertvector must still require equal lane counts");
 
         let (mut il, g) = shuffle_nodes("shuffle", TypeId(3), &[TypeId(3), TypeId(3)]);
         let extra = il.native_expression_variants[0].clone();
