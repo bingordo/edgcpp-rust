@@ -1660,10 +1660,36 @@ fn byte_size(il: &Il, ty: crate::TypeId) -> Result<u64,CodegenError> {
     sizes.get(&root).copied().ok_or_else(||invalid("missing validated layout"))
 }
 
+/// Exact standard binary32/binary64 C float leaves. Extended floating
+/// kinds have no standard float record/proof and stay rejected.
+fn standard_float_bytes(il:&Il,ty:crate::TypeId)
+    ->Result<Option<u8>,CodegenError> {
+    let canonical=canonical_abi_type(il,ty)?;
+    let def=il.types.iter().find(|t|t.id==canonical)
+        .ok_or_else(||invalid("missing standard float type"))?;
+    if semantic(4,def.kind)!=0 {return Ok(None);}
+    let Some(info)=il.c_float_types.iter().find(|f|f.id==canonical) else {
+        return Ok(None);
+    };
+    if !matches!(info.bits,32|64) {
+        return Err(invalid("unsupported standard float width"));
+    }
+    let proof=il.native_scalar_proofs.iter()
+        .find(|p|p.owner==canonical)
+        .ok_or_else(||invalid("standard float type lacks native proof"))?;
+    if !proof.standard_float_abi || proof.integer_abi || proof.signed_i64 {
+        return Err(invalid("standard float type native proof mismatch"));
+    }
+    Ok(Some(info.bits/8))
+}
 fn scalar_layout_bytes(il:&Il,ty:crate::TypeId)->Result<Option<u64>,CodegenError> {
     let def=il.types.iter().find(|t|t.id==ty)
         .ok_or_else(||invalid("missing memory type"))?;
     match semantic(4,def.kind) {
+        0=>match standard_float_bytes(il,ty)? {
+            Some(bytes)=>Ok(Some(u64::from(bytes))),
+            None=>Err(invalid("unsupported aggregate/element size")),
+        },
         1=>{
             let info=il.c_integer_types.iter().find(|t|t.id==ty)
                 .ok_or_else(||invalid("unsupported integer memory layout"))?;
@@ -1965,7 +1991,8 @@ fn validate_record_fields(
                 (end,bit_start,bit_end)
             }
         } else {
-            if !matches!(field_kind,1|5|6|7|9) {
+            if !matches!(field_kind,1|5|6|7|9) &&
+                standard_float_bytes(il,field_type)?.is_none() {
                 return Err(invalid("unsupported record field kind"));
             }
             let width=*sizes.get(&field_type).ok_or_else(||invalid("missing validated field size"))?;
@@ -2018,6 +2045,11 @@ fn checked_aggregate_copy_size(il:&Il,ty:crate::TypeId)->Result<u32,CodegenError
                 let abi=call_type_abi(il,ty)?;
                 if !matches!(abi.bits,8|16|32|64) {
                     return Err(invalid("unsupported aggregate copy element width"));
+                }
+            }
+            0=>{
+                if standard_float_bytes(il,ty)?.is_none() {
+                    return Err(invalid("unsupported aggregate copy element type"));
                 }
             }
             6=>work.push(checked_native_pointer_element(il,ty)?),
@@ -2579,6 +2611,7 @@ impl<'a> NativeConstantWalk<'a> {
             3=>Err(invalid("unconsumed native constant designator")),
             4=>self.apply_integer_leaf(node,ty,offset),
             5=>Err(invalid("dynamic leaf in native constant aggregate tree unsupported")),
+            6=>self.apply_float_leaf(node,ty,offset),
             _=>Err(invalid("unsupported native constant leaf family")),
         }
     }
@@ -2696,6 +2729,32 @@ impl<'a> NativeConstantWalk<'a> {
         } else {
             Err(invalid("native constant integer leaf targets unsupported type"))
         }
+    }
+    fn apply_float_leaf(&mut self,node:&'a crate::NativeCtorConstantNode,
+        ty:crate::TypeId,offset:usize)->Result<(),CodegenError> {
+        let (canonical,kind)=self.canonical_kind(ty)?;
+        if kind!=0 {
+            return Err(invalid("native float leaf targets non-float type"));
+        }
+        let width=standard_float_bytes(self.il,canonical)?
+            .ok_or_else(||invalid("native float leaf targets unsupported float type"))?;
+        if node.family!=6 || node.child_count!=0 {
+            return Err(invalid("native float leaf is not a constant float"));
+        }
+        if node.flags!=0 {
+            return Err(invalid("native float leaf lacks exact IEEE image"));
+        }
+        if let Some(source)=node.ty {
+            if self.canonical_kind(source)?.0!=canonical {
+                return Err(invalid("native float leaf disagrees with subobject type"));
+            }
+        }
+        let bits=native_payload_bits(node.payload)
+            .ok_or_else(||invalid("native float leaf lacks payload"))?;
+        if width<8 && bits>>(u32::from(width)*8)!=0 {
+            return Err(invalid("native float leaf payload exceeds width"));
+        }
+        self.write_bytes(offset,bits,usize::from(width))
     }
     fn apply_repeat(&mut self,node:&'a crate::NativeCtorConstantNode,
         ty:crate::TypeId,offset:usize)->Result<(),CodegenError> {
@@ -5911,6 +5970,14 @@ fn compile_globals(il: &Il) -> Result<Vec<ScalarGlobal>, CodegenError> {
         }
         let declared=*declared_types.get(&id)
             .ok_or_else(||invalid("global missing declared type"))?;
+        // Native record 51 images leave a zero pointer slot for literal or
+        // routine relocations. The CFG does not materialize those target
+        // objects yet, so never silently emit the zero slot.
+        if il.global_literal_relocations.iter().any(|r|r.symbol==id) ||
+           il.global_routine_relocations.iter().any(|r|r.symbol==id) {
+            return Err(invalid(format!(
+                "global {name} has unsupported literal/routine initializer relocation")));
+        }
         let layout=match layouts.entry(declared) {
             std::collections::hash_map::Entry::Occupied(e)=>*e.get(),
             std::collections::hash_map::Entry::Vacant(e)=>*e.insert(cfg_global_layout(il,declared,&name)?),
