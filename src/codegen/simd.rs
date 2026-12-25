@@ -2794,6 +2794,9 @@ pub(super) fn maybe_emit_edg_simd_object(il: &Il)
     }
     let graph = Graph::from_il(il)
         .map_err(|e| reject(format!("invalid EDG graph: {e:?}")))?;
+    if !graph.supplemental_execution_admitted() {
+        return Err(reject("detached statement-expression execution is unsupported"));
+    }
     Ok(Some(emit_module(il, &ts, &graph)?))
 }
 

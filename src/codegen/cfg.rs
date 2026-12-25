@@ -519,7 +519,7 @@ fn lower_gnu_block(
                p.starts_with(&prefix)) {
             continue;
         }
-        if identity.flags & (8 | 16 | 32)!=0 {
+        if identity.flags != 0 {
             return Err(invalid("GNU block contains nontrivial object lifetime/destructor"));
         }
     }
@@ -4419,6 +4419,9 @@ fn lower_qualified_initializers(
 }
 fn compile_il(il: &Il, catalog: &HashMap<crate::SymbolId,CallDeclaration>) -> Result<Vec<Routine>, CodegenError> {
     let graph = Graph::from_il(il).map_err(|e| invalid(format!("EDG graph: {e:?}")))?;
+    if !graph.supplemental_execution_admitted() {
+        return Err(invalid("detached statement-expression execution is unsupported"));
+    }
     let catalog=LoweringCatalog::new(il,catalog);
     let mut out = Vec::new();
     let mut parameters_by_routine=HashMap::<_,Vec<_>>::new();
@@ -9391,20 +9394,22 @@ int main(void){
     }
 
     #[test]
-    fn detached_supplemental_statement_expression_fails_closed() {
+    fn local_initializer_statement_expression_is_admitted() {
         let dir=std::env::temp_dir().join(format!(
-            "edg-detached-statement-expression-{}-{:?}",
+            "edg-owned-statement-expression-{}-{:?}",
             std::process::id(),std::thread::current().id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let source=dir.join("detached.c");
+        let source=dir.join("owned.c");
         std::fs::write(&source,
             "long f(long x){ long y = ({ x + 1; }); return y; }\n").unwrap();
         let result=crate::compile(&[
             "edgcpfe","--gcc","--c11","--no_strict_gnu",
             "--gnu_version","150300",source.to_str().unwrap(),
-        ]);
-        assert!(matches!(result,Err(crate::Error::MalformedCallback)),
-            "detached supplemental statement-expression block must fail closed");
+        ]).expect("source-owned supplemental block must be admitted");
+        assert!(!result.il.native_supplemental_block_nodes.is_empty());
+        let object=crate::codegen::emit_edg_object(&result.il)
+            .expect("source-owned supplemental initializer must lower");
+        assert_eq!(&object[..4],b"\x7fELF");
         let _=std::fs::remove_dir_all(&dir);
     }
 }

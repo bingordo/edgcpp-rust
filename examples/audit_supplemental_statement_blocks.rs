@@ -13,10 +13,25 @@ fn main()->Result<(),Box<dyn std::error::Error>> {
     }).count();
     // Some EDG lowering configurations remove the source block before the
     // backend callback. Do not confuse a successful parse with retained coverage.
-    if roots!=0 && compile(&args).is_ok() {
+    let executable_context=nodes.iter().all(|n| {
+        let owner=&n.owner;
+        let init=&owner.initializer;
+        init.nested.is_none() && if owner.from_exec {
+            init.context==1 && init.position==0 && init.statement.is_some() &&
+                init.expression.is_none()
+        } else {
+            init.context==4 && matches!(init.position,1|4) &&
+                init.statement.is_some() && init.expression.is_some()
+        }
+    });
+    let admitted=compile(&args).is_ok();
+    if roots!=0 && executable_context && !admitted {
+        return Err("source-owned executable supplemental blocks were rejected".into());
+    }
+    if roots!=0 && !executable_context && admitted {
         return Err("execution admission silently accepted detached blocks".into());
     }
-    println!("EDG_SUPPLEMENTAL_BLOCKS roots={roots} nodes={} declarations={declarations} ordinary={ordinary} execution_admitted=false",nodes.len());
+    println!("EDG_SUPPLEMENTAL_BLOCKS roots={roots} nodes={} declarations={declarations} ordinary={ordinary} execution_admitted={admitted}",nodes.len());
     Ok(())
 }
 extern "C" {fn edgcpp_codegen_kind(category:u32,value:u32)->u32;}
