@@ -64,6 +64,7 @@ thread_local uint32_t current_dynamic_init_routine=0;
 thread_local std::unordered_map<const void *, std::string> scope_statement_paths;
 thread_local std::unordered_set<const void *> emitted_routines;
 thread_local std::unordered_set<const void *> emitted_member_edges;
+thread_local std::unordered_set<const void *> emitted_global_storage_records;
 struct PendingStaticLocal {
   const void *variable;
   const void *routine;
@@ -3606,6 +3607,10 @@ static void prepare_lifetimes(a_scope_ptr body, uint32_t routine)
   }
 }
 
+static void emit_global_storage_records(a_variable_ptr v, uint32_t symbol_id,
+                                        const std::string &name,
+                                        bool force_local);
+
 static bool emit_local_scope(a_scope_ptr scope, uint32_t routine,
                              a_routine_ptr source_owner,
                              const std::string &function, uint32_t id,
@@ -3787,12 +3792,14 @@ static bool emit_local_scope(a_scope_ptr scope, uint32_t routine,
       emit_record(31, {num(routine), num(id), num(symbol), num(ty),
                        num(static_cast<unsigned>(var->storage_class)),
                        num(flags), cleanup ? num(cleanup) : absent()});
-      if (group == 1 &&
-          (var->storage_class == sc_static || var->is_thread_local) &&
-          raw_name != nullptr && var->source_corresp.is_local_to_function &&
-          var->source_corresp.enclosing_routine != nullptr) {
-        pending_static_locals.push_back(
-            {var, var->source_corresp.enclosing_routine});
+      if (var->storage_class == sc_static || var->is_thread_local) {
+        // Function-local static/TLS objects are real ELF data storage owned
+        // by this routine, never automatic stack locals. Export their exact
+        // storage metadata, initializer image and materialization provenance.
+        emit_global_storage_records(var, symbol, name, true);
+        if (source_owner != nullptr) {
+          pending_static_locals.push_back({var, source_owner});
+        }
       }
     }
   }
@@ -4429,6 +4436,102 @@ static void emit_initializer_expr(an_expr_node_ptr expr, uint32_t owner,
       })) report_incomplete_snapshot();
 }
 
+/// Emit native storage metadata, materialization provenance and constant
+/// scalar initializer images exactly once for a file-scope object or a
+/// function-local static/TLS object. Function-local statics are owned by
+/// their enclosing routine through event 32; their ELF storage is internal.
+static void emit_global_storage_records(a_variable_ptr v, uint32_t symbol_id,
+                                        const std::string &name,
+                                        bool force_local)
+{
+  if (v == nullptr || symbol_id == 0 ||
+      !emitted_global_storage_records.insert(v).second) return;
+  const unsigned linkage = v->storage_class == sc_extern ? 1u :
+                           v->storage_class == sc_static ? 2u : 3u;
+  const bool is_local = force_local || v->source_corresp.is_local_to_function ||
+                        name.find(")::") != std::string::npos;
+  emit_record(47, {num(symbol_id), num(linkage),
+                   num(v->has_explicit_initializer ? 1u : 0u),
+                   num(v->is_thread_local ? 1u : 0u),
+                   num(is_local ? 1u : 0u)});
+  unsigned attribute_flags = 0;
+#if GNU_EXTENSIONS_ALLOWED
+  attribute_flags |= (v->is_weak ? 128u : 0u) |
+                     (v->is_weakref ? 256u : 0u) |
+                     (v->is_gnu_alias ? 512u : 0u);
+#endif
+#if GNU_EXTENSIONS_ALLOWED || MICROSOFT_EXTENSIONS_ALLOWED
+  attribute_flags |= (v->section != nullptr ? 1024u : 0u);
+#endif
+  const unsigned materialization_flags =
+      (v->is_nonreal ? 1u : 0u) |
+      (v->is_prototype_instantiation ? 2u : 0u) |
+      (v->is_template_variable ? 4u : 0u) |
+      (v->compiler_generated ? 8u : 0u) |
+      (v->used ? 16u : 0u) |
+      (v->address_taken ? 32u : 0u) |
+      (v->source_corresp.is_class_member ? 64u : 0u) |
+      attribute_flags;
+  std::string native_section_text;
+  edgcpp_field native_section = absent();
+#if GNU_EXTENSIONS_ALLOWED || MICROSOFT_EXTENSIONS_ALLOWED
+  if (v->section != nullptr) {
+    native_section_text = v->section;
+    native_section = txt(native_section_text);
+  }
+#endif
+  edgcpp_field native_visibility = absent();
+#if GNU_EXTENSIONS_ALLOWED && GNU_VISIBILITY_ATTRIBUTE_ALLOWED
+  native_visibility = num(static_cast<unsigned>(v->ELF_visibility));
+#endif
+  emit_record(RECORD_NATIVE_GLOBAL_MATERIALIZATION,
+              {num(symbol_id), num(materialization_flags),
+               native_section, native_visibility});
+  // Only scalar static integer constants representable in i64 are exported
+  // as values. Aggregate and dynamic initializers stay opaque.
+  if (v->init_kind == initk_static && v->initializer.constant != nullptr &&
+      v->initializer.constant->kind == ck_integer) {
+    a_constant_ptr c = v->initializer.constant;
+    a_boolean overflow = FALSE;
+    bool have_value = false;
+    int64_t value = 0;
+    if (int_constant_is_signed(c)) {
+      a_host_large_integer n = value_of_integer_constant(c, &overflow);
+      if (!overflow && sizeof(n) <= sizeof(int64_t)) {
+        value = static_cast<int64_t>(n);
+        have_value = true;
+      }
+    } else {
+      a_host_large_unsigned n = unsigned_value_of_integer_constant(c, &overflow);
+      if (!overflow && n <= static_cast<a_host_large_unsigned>(
+          std::numeric_limits<int64_t>::max())) {
+        value = static_cast<int64_t>(n);
+        have_value = true;
+      }
+    }
+    if (have_value) emit_record(15, {num(symbol_id), signed_num(value)});
+  }
+  // M14: native IEEE scalar initializer image, not source spelling or an
+  // inferred zero. This never authorizes dynamic initialization.
+  if (v->init_kind == initk_static &&
+      v->has_explicit_initializer && v->initializer.constant != nullptr) {
+    uint32_t width = 0;
+    uint64_t bits = 0;
+    const uint32_t type_id = emit_type(v->type, 0);
+    if (type_id != 0 &&
+        standard_float_image(v->initializer.constant, v->type, width, bits)) {
+      emit_record(60, {num(symbol_id), num(type_id), num(width), num(bits)});
+    }
+    uint64_t ld_low = 0, ld_high = 0;
+    if (type_id != 0 &&
+        x87_long_double_image(v->initializer.constant, v->type,
+                              ld_low, ld_high)) {
+      emit_record(RECORD_LONG_DOUBLE_GLOBAL_INITIALIZER,
+                  {num(symbol_id), num(type_id), num(ld_low), num(ld_high)});
+    }
+  }
+}
+
 static void collect_scope_contents(a_scope_ptr scope,const std::string &prefix)
 {
   // In the standard EDG configuration this scope-owned list, not the
@@ -4837,14 +4940,10 @@ static void collect_scope_contents(a_scope_ptr scope,const std::string &prefix)
       // 47: file/global storage metadata; keep native classification out
       // of the Rust codegen. A declaration with an explicit initializer is
       // a definition even when its storage class says extern.
-      const unsigned linkage = v->storage_class == sc_extern ? 1u :
-                               v->storage_class == sc_static ? 2u : 3u;
       const bool is_local = v->source_corresp.is_local_to_function ||
                             name.find(")::") != std::string::npos;
-      emit_record(47, {num(symbol_id), num(linkage),
-                       num(v->has_explicit_initializer ? 1u : 0u),
-                       num(v->is_thread_local ? 1u : 0u),
-                       num(is_local ? 1u : 0u)});
+      (void)is_local;
+      emit_global_storage_records(v, symbol_id, name, false);
       // EDG's separate-init configuration preserves a direct native pointer
       // from each file/namespace variable to the routine lowering assigned.
       // The normal configuration has no such IL field and MUST NOT invent it
@@ -4866,55 +4965,8 @@ static void collect_scope_contents(a_scope_ptr scope,const std::string &prefix)
         }
       }
 #endif
-      // Source-owned materialization classification. These flags describe
-      // whether a C++ template/prototype declaration can represent a
-      // runtime object; they do not prove there is no startup effect.
-      // This is an ordinary back_end() IL snapshot, not an EDG source hook.
-      // Record 100 is mandatory for each exported global. Its high bits
-      // preserve native EDG's applied GNU data attributes, independently of
-      // sc_extern/sc_static classification (which C weak does not change).
-      // Neither the presence nor the absence of these attributes grants
-      // native codegen admission until the section name and ELF contract are
-      // independently complete.
-      unsigned attribute_flags = 0;
-#if GNU_EXTENSIONS_ALLOWED
-      attribute_flags |= (v->is_weak ? 128u : 0u) |
-                         (v->is_weakref ? 256u : 0u) |
-                         (v->is_gnu_alias ? 512u : 0u);
-#endif
-#if GNU_EXTENSIONS_ALLOWED || MICROSOFT_EXTENSIONS_ALLOWED
-      attribute_flags |= (v->section != nullptr ? 1024u : 0u);
-#endif
-      const unsigned materialization_flags =
-          (v->is_nonreal ? 1u : 0u) |
-          (v->is_prototype_instantiation ? 2u : 0u) |
-          (v->is_template_variable ? 4u : 0u) |
-          (v->compiler_generated ? 8u : 0u) |
-          (v->used ? 16u : 0u) |
-          (v->address_taken ? 32u : 0u) |
-          (v->source_corresp.is_class_member ? 64u : 0u) |
-          attribute_flags;
-      // The complete native section name and the EDG ELF visibility kind
-      // belong to the SAME mandatory per-global record as the attribute bits.
-      // An absent section is distinct from an empty or truncated name.
-      // Missing visibility under non-ELF configurations is explicitly unknown.
-      std::string native_section_text;
-      edgcpp_field native_section = absent();
-#if GNU_EXTENSIONS_ALLOWED || MICROSOFT_EXTENSIONS_ALLOWED
-      if (v->section != nullptr) {
-        // txt() borrows string storage: keep it alive through emit_record.
-        // txt(v->section) would borrow a temporary and dangle here.
-        native_section_text = v->section;
-        native_section = txt(native_section_text);
-      }
-#endif
-      edgcpp_field native_visibility = absent();
-#if GNU_EXTENSIONS_ALLOWED && GNU_VISIBILITY_ATTRIBUTE_ALLOWED
-      native_visibility = num(static_cast<unsigned>(v->ELF_visibility));
-#endif
-      emit_record(RECORD_NATIVE_GLOBAL_MATERIALIZATION,
-                  {num(symbol_id), num(materialization_flags),
-                   native_section, native_visibility});
+      // Source-owned materialization classification (event 100) is emitted
+      // together with this variable's storage identity above.
       if ((v->storage_class == sc_static || v->is_thread_local) &&
           v->source_corresp.is_local_to_function) {
         if (v->source_corresp.enclosing_routine != nullptr &&
@@ -4981,52 +5033,8 @@ static void collect_scope_contents(a_scope_ptr scope,const std::string &prefix)
         }
       }
 #endif
-      // Only scalar static integer constants representable in i64 are
-      // exported as values. Aggregate and dynamic initializers stay opaque.
-      if (v->init_kind == initk_static && v->initializer.constant != nullptr &&
-          v->initializer.constant->kind == ck_integer) {
-        a_constant_ptr c = v->initializer.constant;
-        a_boolean overflow = FALSE;
-        bool have_value = false;
-        int64_t value = 0;
-        if (int_constant_is_signed(c)) {
-          a_host_large_integer n = value_of_integer_constant(c, &overflow);
-          if (!overflow && sizeof(n) <= sizeof(int64_t)) {
-            value = static_cast<int64_t>(n);
-            have_value = true;
-          }
-        } else {
-          a_host_large_unsigned n = unsigned_value_of_integer_constant(c, &overflow);
-          if (!overflow && n <= static_cast<a_host_large_unsigned>(
-              std::numeric_limits<int64_t>::max())) {
-            value = static_cast<int64_t>(n);
-            have_value = true;
-          }
-        }
-        if (have_value) emit_record(15, {num(symbol_id), signed_num(value)});
-      }
-      // M14: native IEEE scalar file-scope initializer image, not source
-      // spelling or an inferred zero. This never authorizes dynamic init.
-      if (v->init_kind == initk_static &&
-          v->has_explicit_initializer && v->initializer.constant != nullptr) {
-        uint32_t width = 0;
-        uint64_t bits = 0;
-        const uint32_t type_id = emit_type(v->type, 0);
-        if (type_id != 0 &&
-            standard_float_image(v->initializer.constant, v->type,
-                                 width, bits)) {
-          emit_record(60, {num(symbol_id), num(type_id),
-                           num(width), num(bits)});
-        }
-        uint64_t ld_low = 0, ld_high = 0;
-        if (type_id != 0 &&
-            x87_long_double_image(v->initializer.constant, v->type,
-                                  ld_low, ld_high)) {
-          emit_record(RECORD_LONG_DOUBLE_GLOBAL_INITIALIZER,
-                      {num(symbol_id), num(type_id),
-                       num(ld_low), num(ld_high)});
-        }
-      }
+      // Integer and IEEE scalar initializer images are emitted with the
+      // storage identity above. Aggregate/dynamic initializers stay opaque.
       if (v->init_kind == initk_static && v->initializer.constant != nullptr) {
         std::string hex;
         NativeAggregateRelocations relocations;
@@ -5407,6 +5415,7 @@ extern "C" int edgcpp_compile(int argc, char **argv,
   scope_statement_paths.clear();
   emitted_routines.clear();
   emitted_member_edges.clear();
+  emitted_global_storage_records.clear();
   routine_names.clear();
   used_routine_names.clear();
   unresolved_members.clear();
@@ -5436,6 +5445,7 @@ extern "C" int edgcpp_compile(int argc, char **argv,
   scope_statement_paths.clear();
   emitted_routines.clear();
   emitted_member_edges.clear();
+  emitted_global_storage_records.clear();
   routine_names.clear();
   used_routine_names.clear();
   unresolved_members.clear();

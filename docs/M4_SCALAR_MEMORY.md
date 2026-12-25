@@ -11,7 +11,9 @@ not silently claimed as M4 support.
   event 47, and ensures referenced variables have copied symbol/type edges.
 - Rust resolves globals by EDG `SymbolId` and validates exact scalar width
   (8/16/32/64), signedness and `_Bool`. It refuses ambiguous symbol names,
-  TLS, qualified, address-taken, aggregate and unsupported storage forms.
+  qualified, address-taken, aggregate and unsupported storage forms; the
+  follow-on M14 storage slice adds checked source-owned TLS and function-local
+  static storage through the same identity model.
 - The typed expression IR distinguishes SSA locals/parameters from real global
   lvalues. Globals support loads, assignment, compound arithmetic/bitwise
   operations, prefix and postfix increment/decrement, including M3 sequencing
@@ -52,9 +54,10 @@ EDG rebuild is needed.
 
 ## Scope boundary and next milestone
 
-M4 does **not** implement general pointers, arrays, aliases, field lvalues,
-volatile/atomic semantics, TLS, dynamic global initialization, arbitrary C++
-linkage, or C object models beyond ordinary scalar data. Unsupported forms
+M4 did **not** implement general pointers, arrays, aliases, field lvalues,
+volatile/atomic semantics, dynamic global initialization, arbitrary C++
+linkage, or C object models beyond ordinary scalar data (later M14 slices add
+source-owned TLS/static-local scalar storage). Unsupported forms
 are rejected instead of manufacturing an SSA value or an unsafe relocation.
 Address-taken locals depend on pointer/address operations and stack slots:
 both are now explicit prerequisites of **M5**. In particular this milestone

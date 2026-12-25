@@ -16,8 +16,10 @@ evaluating unverified constant expressions in Rust.
 
 The owned Rust IL stores and validates the event with exact width and
 bounds. The FP reference checks the native declared source type,
-linkage/storage class, absence of TLS and local-static provenance, and
-uniqueness of the image. A visible explicit image becomes a real
+linkage/storage class, source-owned storage provenance (including explicit
+TLS and function-local static storage; see
+[M14_FP_GLOBAL_STORAGE](M14_FP_GLOBAL_STORAGE.md)), and uniqueness of the
+image. A visible explicit image becomes a real
 aligned ELF `.data` definition with its exact bytes; ordinary
 tentative/uninitialized definitions remain aligned `.bss`. A
 source `extern` declaration with an initializer is a definition,
@@ -36,17 +38,20 @@ writes, genuine BSS zeros and observable generated stores. GCC and
 Cranelift objects run with the *same* separate GCC driver.
 
 Negative C fixtures must fail without partial ELF for qualified
-volatile globals, thread-local initialized data, and unmodeled
-integer global access in the FP source path. Existing
+volatile globals, unsupported static aggregate initializers, and unmodeled
+integer global access in the FP source path. The earlier TLS fixtures are
+now positive source-owned TLS coverage. Existing
 `m14_fp_zero_owned_globals_bad_init.c` becomes a positive
 supported example by design, rather than a false failure gate.
 
 ## Limitations
 
-Only file-scope explicit standard IEEE scalar constant initializers
-are accepted. Dynamic initializers, aggregates, relocations, TLS,
-volatile/atomic, pointer and address-taken local memory, and the full
-source storage/lifetime model still fail closed. This does not
+Only explicit standard IEEE scalar constant initializers are accepted.
+Dynamic initializers, aggregates, relocations, volatile/atomic qualified
+memory, pointer and address-taken local memory, and the full source
+storage/lifetime model still fail closed; source-owned TLS and persistent
+function-local scalar definitions are supported through their checked ELF
+storage path. This does not
 introduce a backend-neutral semantic projection or support arbitrary
 C expressions and the floating environment; these remain on
 [M14 issue #60](https://github.com/bingordo/edgcpp-rust/issues/60).

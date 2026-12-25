@@ -417,7 +417,14 @@ fn lower(
             for decl in graph.declarations_at(function, path) {
                 found = true;
                 if decl.is_vla { return Err(invalid("VLA unsupported")); }
-                cfg_checked_local(il, locals, decl.symbol)?;
+                if locals.slot(decl.symbol).is_some() {
+                    cfg_checked_local(il, locals, decl.symbol)?;
+                } else {
+                    let storage=super::checked_global_storage(il,decl.symbol)?;
+                    if !storage.local_static {
+                        return Err(invalid("declaration is not a checked local or static object"));
+                    }
+                }
             }
             if !found { return Err(invalid("non-variable declaration unsupported")); }
             Ok(Vec::new())
@@ -1189,15 +1196,8 @@ fn lvalue_memory_access(
 fn scalar_global(
     il: &Il, symbol: crate::SymbolId,
 ) -> Result<(String, CAbiInt), CodegenError> {
-    let meta = il.global_variables.iter().find(|g| g.symbol == symbol)
-        .ok_or_else(|| invalid(format!("unresolved/nonlocal variable {}",symbol.0)))?;
-    if meta.thread_local || meta.local_to_function ||
-       il.static_local_owners.iter().any(|o| o.symbol == symbol) {
-        return Err(invalid("TLS or function-local static global unsupported"));
-    }
-    let name = il.symbols.iter().find(|s| s.id == symbol && s.kind == 2)
-        .map(|s| s.name.clone())
-        .ok_or_else(|| invalid("global has no variable symbol"))?;
+    let storage = super::checked_global_storage(il, symbol)?;
+    let name = storage.name;
     if name.is_empty() ||
        !name.bytes().next().is_some_and(|c| c.is_ascii_alphabetic() || c == b'_') ||
        !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
@@ -1234,14 +1234,8 @@ fn scalar_global_type(il:&Il,ty:crate::TypeId,name:&str)->Result<CAbiInt,Codegen
 /// than loading eight bytes of their first element.
 fn global_value_type(il:&Il,symbol:crate::SymbolId)
     -> Result<(String,Option<CAbiInt>),CodegenError> {
-    let meta=il.global_variables.iter().find(|g|g.symbol==symbol)
-        .ok_or_else(||invalid("unresolved global symbol"))?;
-    if meta.thread_local || meta.local_to_function ||
-       il.static_local_owners.iter().any(|o|o.symbol==symbol) {
-        return Err(invalid("TLS/static function global unsupported"));
-    }
-    let name=il.symbols.iter().find(|s|s.id==symbol && s.kind==2)
-        .map(|s|s.name.clone()).ok_or_else(||invalid("global missing name"))?;
+    let storage=super::checked_global_storage(il,symbol)?;
+    let name=storage.name;
     if name.is_empty() || !name.bytes().next().is_some_and(|c|c.is_ascii_alphabetic()||c==b'_') ||
        !name.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_') {
         return Err(invalid("global has non-C/ambiguous linkage name"));
@@ -1253,7 +1247,7 @@ fn global_value_type(il:&Il,symbol:crate::SymbolId)
         byte_size(il,ty)?;
         Ok((name,None))
     } else {
-        let (name,scalar)=scalar_global(il,symbol)?;
+        let scalar=scalar_global_type(il,ty,&name)?;
         Ok((name,Some(scalar)))
     }
 }
@@ -1847,12 +1841,9 @@ fn lower_address(
             if let Some(i)=locals.slot(sym) {
                 return Ok(Expr::AddressLocal(i));
             }
-            // Globals require a validated EDG storage identity.
-            let meta=il.global_variables.iter().find(|g|g.symbol==sym)
-                .ok_or_else(||invalid("address of non-storage symbol"))?;
-            if meta.thread_local || meta.local_to_function {
-                return Err(invalid("unsupported TLS/static-local address"));
-            }
+            // Globals, TLS objects and function-local statics all use the
+            // checked EDG storage identity and addressable ELF data symbols.
+            catalog.global_type(il,sym)?;
             Ok(Expr::AddressGlobal(sym))
         }
         6 => {
@@ -3224,7 +3215,18 @@ fn compile_il(il: &Il, catalog: &HashMap<crate::SymbolId,CallDeclaration>) -> Re
     let mut parameters_by_routine=HashMap::<_,Vec<_>>::new();
     for p in &il.function_parameters {parameters_by_routine.entry(p.routine).or_default().push(p);}
     let mut locals_by_routine=HashMap::<_,Vec<_>>::new();
-    for v in &il.local_variables {locals_by_routine.entry(v.routine).or_default().push(v);}
+    for v in &il.local_variables {
+        if v.static_storage {
+            let storage=super::checked_global_storage(il,v.symbol)?;
+            if !storage.local_static || v.structured_binding ||
+               v.handler_parameter || v.compiler_generated {
+                return Err(invalid(format!(
+                    "unsupported function-local static storage for {}",v.symbol.0)));
+            }
+            continue;
+        }
+        locals_by_routine.entry(v.routine).or_default().push(v);
+    }
     let mut storage_sizes=HashMap::new();
     let mut storage_alignments=HashMap::new();
     for entity in &il.entities {
@@ -4465,6 +4467,7 @@ struct ScalarGlobal {
     ty: CAbiInt,
     access: MemoryAccess,
     linkage: Linkage,
+    tls: bool,
     initializer: Option<Vec<u8>>,
     relocations: Vec<(usize,crate::SymbolId,i64)>,
     storage_bytes: usize,
@@ -4476,7 +4479,7 @@ struct ScalarGlobal {
 /// define storage. Unreferenced file-scope statics can still be eliminated,
 /// and unrelated C++ globals retain the previous referenced-only policy.
 fn requires_c_global_definition(meta: &crate::GlobalVariable, cpp: Option<bool>) -> bool {
-    cpp == Some(false) && !meta.thread_local && !meta.local_to_function &&
+    cpp == Some(false) && !meta.local_to_function &&
         (meta.linkage == 3 || (meta.linkage == 1 && meta.explicit_initializer))
 }
 
@@ -4577,11 +4580,6 @@ fn compile_globals(il: &Il) -> Result<Vec<ScalarGlobal>, CodegenError> {
     for g in &il.global_variables {metadata.entry(g.symbol).or_insert(g);}
     let mut declared_types=HashMap::new();
     for t in &il.symbol_types {declared_types.entry(t.symbol).or_insert(t.ty);}
-    let mut names=HashMap::new();
-    for sym in &il.symbols {
-        if sym.kind==2 {names.entry(sym.id).or_insert(sym.name.as_str());}
-    }
-    let static_locals:HashSet<_>=il.static_local_owners.iter().map(|o|o.symbol).collect();
     let mut layouts=HashMap::<crate::TypeId,CfgGlobalLayout>::new();
     // A referenced FP object still needs typed FP expression lowering; do
     // not accidentally expose its bytes through the integer CFG backend.
@@ -4598,8 +4596,7 @@ fn compile_globals(il: &Il) -> Result<Vec<ScalarGlobal>, CodegenError> {
             .filter(|meta| requires_c_global_definition(meta,il.cpp_language))
             .map(|meta|meta.symbol));
     for id in references {
-        let Some(&meta)=metadata.get(&id) else {continue;};
-        if !seen.insert(id) {continue;}
+        if !metadata.contains_key(&id) || !seen.insert(id) {continue;}
         // The FP-only routine backend and the integer CFG must agree on
         // exact IEEE global data images. An unreferenced external C float
         // definition is still required by independently linked objects,
@@ -4607,7 +4604,7 @@ fn compile_globals(il: &Il) -> Result<Vec<ScalarGlobal>, CodegenError> {
         if il.cpp_language==Some(false) &&
             !source_references.contains(&id) &&
             super::fp::is_standard_fp_global_type(il,id) {
-            let (name,fp_ty,linkage,initializer)=
+            let (name,fp_ty,linkage,tls,initializer)=
                 super::fp::source_fp_global(il,id)?;
             let storage_bytes=match fp_ty {
                 super::fp::FloatType::F32=>4usize,
@@ -4619,16 +4616,14 @@ fn compile_globals(il: &Il) -> Result<Vec<ScalarGlobal>, CodegenError> {
                 // Keep a correctly sized placeholder machine descriptor
                 // solely for the ELF symbol declaration bookkeeping.
                 ty:CAbiInt{bits:(storage_bytes*8) as u8,signed:false,is_bool:false},
-                access:MemoryAccess::Ordinary,linkage,initializer,
+                access:MemoryAccess::Ordinary,linkage,tls,initializer,
                 relocations:Vec::new(),storage_bytes,
                 alignment:storage_bytes as u64,
             });
             continue;
         }
-        if meta.thread_local || meta.local_to_function || static_locals.contains(&id) {
-            return Err(invalid("TLS/static function global unsupported"));
-        }
-        let name=*names.get(&id).ok_or_else(||invalid("global missing name"))?;
+        let storage=super::checked_global_storage(il,id)?;
+        let name=storage.name;
         if name.is_empty() || !name.bytes().next().is_some_and(|c|c.is_ascii_alphabetic()||c==b'_') ||
            !name.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_') {
             return Err(invalid("global has non-C/ambiguous linkage name"));
@@ -4637,15 +4632,15 @@ fn compile_globals(il: &Il) -> Result<Vec<ScalarGlobal>, CodegenError> {
             .ok_or_else(||invalid("global missing declared type"))?;
         let layout=match layouts.entry(declared) {
             std::collections::hash_map::Entry::Occupied(e)=>*e.get(),
-            std::collections::hash_map::Entry::Vacant(e)=>*e.insert(cfg_global_layout(il,declared,name)?),
+            std::collections::hash_map::Entry::Vacant(e)=>*e.insert(cfg_global_layout(il,declared,&name)?),
         };
         let CfgGlobalLayout {scalar,bytes:storage_bytes,alignment,access}=layout;
         let ty=scalar.unwrap_or(CAbiInt{bits:64,signed:false,is_bool:false});
-        let defined = meta.linkage != 1 || meta.explicit_initializer;
+        let defined = storage.linkage != 1 || storage.explicit_initializer;
         let linkage = if !defined { Linkage::Import }
-            else if meta.linkage == 2 { Linkage::Local }
+            else if storage.linkage == 2 || storage.local_static { Linkage::Local }
             else { Linkage::Export };
-        let initializer = if meta.explicit_initializer {
+        let initializer = if storage.explicit_initializer {
             if scalar.is_none() {
                 let image=initializers.aggregates.get(&id).copied().flatten()
                     .ok_or_else(||invalid(format!(
@@ -4666,19 +4661,25 @@ fn compile_globals(il: &Il) -> Result<Vec<ScalarGlobal>, CodegenError> {
         } else { None };
         let mut relocations=Vec::new();
         if let Some(records)=initializers.relocations.get(&id) {
-            if scalar.is_some() || !meta.explicit_initializer {
+            if scalar.is_some() || !storage.explicit_initializer {
                 return Err(invalid("unsupported aggregate pointer relocation"));
             }
             relocations.reserve(records.len());
             for reloc in records {
                 let start=usize::try_from(reloc.offset)
                     .map_err(|_|invalid("aggregate relocation offset out of range"))?;
+                if super::checked_global_storage(il,reloc.target)?.tls {
+                    return Err(invalid("unsupported data relocation to TLS object"));
+                }
                 relocations.push((start,reloc.target,reloc.addend));
             }
             validate_aggregate_relocations(&mut relocations,storage_bytes)?;
+            if storage.tls {
+                return Err(invalid("unsupported aggregate relocation in TLS object"));
+            }
         }
         result.push(ScalarGlobal {
-            symbol:id,name:name.to_owned(),ty,access,linkage,initializer,relocations,storage_bytes,alignment
+            symbol:id,name,ty,access,linkage,tls:storage.tls,initializer,relocations,storage_bytes,alignment
         });
     }
     Ok(result)
@@ -4692,6 +4693,7 @@ fn emit_routines_with_globals(
 ) -> Result<Vec<u8>, CodegenError> {
     let mut flags = settings::builder();
     flags.set("opt_level","speed").map_err(|e| CodegenError::Backend(e.to_string()))?;
+    flags.set("tls_model","elf_gd").map_err(|e| CodegenError::Backend(e.to_string()))?;
     let isa = cranelift_codegen::isa::lookup_by_name(target::ABI.isa_name())
         .map_err(|e| CodegenError::UnsupportedTarget(e.to_string()))?
         .finish(settings::Flags::new(flags))
@@ -4703,7 +4705,7 @@ fn emit_routines_with_globals(
     // relocations may reference a later-defined variable.
     let mut declared = HashMap::new();
     for g in globals {
-        let id = module.declare_data(&g.name,g.linkage,true,false)
+        let id = module.declare_data(&g.name,g.linkage,true,g.tls)
             .map_err(|e| CodegenError::Backend(e.to_string()))?;
         if declared.insert(g.symbol,(id,g.ty,g.access)).is_some() {
             return Err(invalid("duplicate global identity"));
@@ -6043,7 +6045,7 @@ mod audit_c_external_global_definition_tests {
         assert!(!requires_c_global_definition(&meta(3,true),None));
         let mut tls=meta(3,true);
         tls.thread_local=true;
-        assert!(!requires_c_global_definition(&tls,Some(false)));
+        assert!(requires_c_global_definition(&tls,Some(false)));
         let mut local=meta(3,true);
         local.local_to_function=true;
         assert!(!requires_c_global_definition(&local,Some(false)));
