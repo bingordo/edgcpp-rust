@@ -75,6 +75,13 @@ struct PendingNamedStatic {
   std::string qualified_name;
 };
 thread_local std::vector<PendingNamedStatic> pending_named_statics;
+// Referenced compiler-generated file-scope temporaries of complex/vector
+// type (e.g. lowered complex constants). They have no source name, so the
+// ordinary source-named global loop would otherwise omit their storage and
+// constant image. Only types with an explicit lowered representation are
+// tracked; unrelated C++ temporaries remain untouched.
+thread_local std::unordered_set<const void *> referenced_complex_temporaries;
+thread_local std::unordered_set<const void *> emitted_complex_temporaries;
 thread_local std::unordered_map<const void *, std::string> routine_names;
 thread_local std::unordered_set<std::string> used_routine_names;
 struct PendingMember {
@@ -881,6 +888,11 @@ static a_type_ptr native_related_type(a_type_ptr type,unsigned &relation)
   } else if (type->kind == tk_typeref) {
     related = type->variant.typeref.type;
     relation = 4; // Underlying typedef / qualified type.
+#if GNU_EXTENSIONS_ALLOWED && GNU_VECTOR_TYPES_ALLOWED
+  } else if (type->kind == tk_vector) {
+    related = type->variant.vector.element_type;
+    relation = 5; // GNU vector element type.
+#endif
   }
   return related;
 }
@@ -2011,6 +2023,34 @@ static a_type_ptr object_initializer_type(a_type_ptr type) {
   while (type!=nullptr && type->kind==tk_typeref) type=next(type);
   return type;
 }
+
+// Recognize the lowered C99 complex struct representation and GNU vector
+// types. The bridge only uses this to retain storage/initializer metadata for
+// compiler-generated temporaries; Rust independently validates the complete
+// layout and ABI before emitting code.
+static bool is_complex_or_vector_type(a_type_ptr type) {
+  type = object_initializer_type(type);
+  if (type == nullptr || type->incomplete) return false;
+#if GNU_EXTENSIONS_ALLOWED && GNU_VECTOR_TYPES_ALLOWED
+  if (type->kind == tk_vector) return true;
+#endif
+#if C99_IL_EXTENSIONS_SUPPORTED
+  if (type->kind == tk_struct) {
+    a_field_ptr field = type->variant.class_struct_union.field_list;
+    if (field == nullptr || field->next != nullptr ||
+        field->is_bit_field || field->offset != 0 ||
+        field->offset_bit_remainder != 0) return false;
+    a_type_ptr array = object_initializer_type(field->type);
+    if (array == nullptr || array->kind != tk_array ||
+        array->incomplete || array->variant.array.is_variable_size_array ||
+        array->variant.array.is_template_dependent_size_array ||
+        array->variant.array.variant.number_of_elements != 2) return false;
+    a_type_ptr element = object_initializer_type(array->variant.array.element_type);
+    return element != nullptr && element->kind == tk_float && !element->incomplete;
+  }
+#endif
+  return false;
+}
 // Resolve each original EDG C typedef-qualified array element before
 // calculating its stride. Never trust zero raw tk_typeref size or infer a
 // default ABI element extent: source array bytes must match the full bound.
@@ -2492,6 +2532,16 @@ static bool constant_initializer_image(
         if (work.element==nullptr) return false;
         work.count=type->variant.array.variant.number_of_elements;
         work.step=phase::array_items;
+#if GNU_EXTENSIONS_ALLOWED && GNU_VECTOR_TYPES_ALLOWED
+      } else if (type->kind==tk_vector) {
+        work.element=object_initializer_type(type->variant.vector.element_type);
+        if (work.element==nullptr || work.element->incomplete ||
+            work.element->size==0 || type->size==0 ||
+            type->size % work.element->size != 0) return false;
+        work.count=type->size / work.element->size;
+        if (work.count==0) return false;
+        work.step=phase::array_items;
+#endif
       } else if (type->kind==tk_struct || type->kind==tk_union) {
         work.field=type->variant.class_struct_union.field_list;
         if (!native_next_count(work.field,native_count)) return false;
@@ -2604,8 +2654,12 @@ static bool aggregate_initializer_image(
     NativeAggregateRelocations *relocations = nullptr) {
   type = object_initializer_type(type);
   if (root == nullptr || type == nullptr || type->incomplete ||
-      (type->kind != tk_array && type->kind != tk_struct &&
-       type->kind != tk_union) || !native_image_size_fits(type->size)) return false;
+      !(type->kind == tk_array || type->kind == tk_struct ||
+        type->kind == tk_union
+#if GNU_EXTENSIONS_ALLOWED && GNU_VECTOR_TYPES_ALLOWED
+        || type->kind == tk_vector
+#endif
+       ) || !native_image_size_fits(type->size)) return false;
   std::vector<uint8_t> bytes(static_cast<size_t>(type->size), 0);
   if (!constant_initializer_image(root, type, 0, bytes, 0,
                                   relocations)) return false;
@@ -3484,6 +3538,13 @@ static uint32_t emit_variable_type(a_variable_ptr var)
     if (found != symbol_ids.end()) {
       emit_record(25, {num(found->second), num(type_id)});
     }
+  }
+  if (type_id != 0 && var->storage_class == sc_static &&
+      source_name(var->source_corresp) == nullptr &&
+      !var->source_corresp.is_local_to_function &&
+      var->source_corresp.enclosing_routine == nullptr &&
+      is_complex_or_vector_type(var->type)) {
+    referenced_complex_temporaries.insert(var);
   }
   return type_id;
 }
@@ -5199,6 +5260,47 @@ static a_scope_ptr collect_named_type(a_type_ptr t,a_scope_ptr scope)
   return nullptr;
 }
 
+// Emit storage and constant-image metadata for referenced compiler-generated
+// file-scope complex/vector temporaries. These have no source name, so the
+// ordinary source-named global loop cannot expose them. Rust synthesizes a
+// local ELF spelling from the stable symbol ID and validates the complete
+// type/layout before using the image.
+static void emit_referenced_complex_temporaries()
+{
+  for (const void *raw : referenced_complex_temporaries) {
+    a_variable_ptr v = const_cast<a_variable_ptr>(
+        static_cast<const a_variable *>(raw));
+    if (v == nullptr || !emitted_complex_temporaries.insert(v).second) continue;
+    if (v->source_corresp.is_local_to_function ||
+        v->source_corresp.enclosing_routine != nullptr) continue;
+    if (v->storage_class != sc_static) {
+      report_incomplete_snapshot();
+      continue;
+    }
+    const uint32_t symbol_id = emit_symbol(v, 2, "<initialized>");
+    const uint32_t ty = emit_variable_type(v);
+    if (symbol_id == 0 || ty == 0) {
+      report_incomplete_snapshot();
+      continue;
+    }
+    emit_record(47, {num(symbol_id), num(2),
+                     num(v->has_explicit_initializer ? 1u : 0u),
+                     num(0), num(0)});
+    emit_record(RECORD_NATIVE_GLOBAL_MATERIALIZATION,
+                {num(symbol_id), num(8u | 16u), absent(), absent()});
+    if (v->init_kind == initk_static && v->initializer.constant != nullptr) {
+      std::string hex;
+      if (aggregate_initializer_image(v->initializer.constant, v->type, hex)) {
+        emit_record(51, {num(symbol_id), num(ty), txt(hex)});
+      } else {
+        report_incomplete_snapshot();
+      }
+    } else {
+      report_incomplete_snapshot();
+    }
+  }
+}
+
 // Class scopes may be reached from several declarations, so retain the
 // original global visited set. Resume each type/namespace list only after
 // its child scope is complete; preserve symbol IDs and scope-key order.
@@ -5254,6 +5356,7 @@ static void collect_scope(a_scope_ptr root,const std::string &root_prefix)
       stack.pop_back();
     }
   }
+  emit_referenced_complex_temporaries();
 }
 
 // Report the source inclusion tree only for callers requesting dependencies.
@@ -5465,6 +5568,8 @@ extern "C" int edgcpp_compile(int argc, char **argv,
   named_class_types.clear();
   pending_static_locals.clear();
   pending_named_statics.clear();
+  referenced_complex_temporaries.clear();
+  emitted_complex_temporaries.clear();
   current_callback = callback;
   current_user_data = user_data;
   // EDG is built with -fno-exceptions; its callable path returns a status.
@@ -5495,6 +5600,8 @@ extern "C" int edgcpp_compile(int argc, char **argv,
   named_class_types.clear();
   pending_static_locals.clear();
   pending_named_statics.clear();
+  referenced_complex_temporaries.clear();
+  emitted_complex_temporaries.clear();
   return status;
 }
 
@@ -5627,6 +5734,31 @@ extern "C" unsigned edgcpp_codegen_kind(unsigned category, unsigned value)
         value == static_cast<unsigned>(eok_points_to_member_call) ||
         value == static_cast<unsigned>(eok_dot_pm_call) ||
         value == static_cast<unsigned>(eok_points_to_pm_call)) return 55;
+    // GNU vector and C99 complex operators. Keep distinct semantic IDs so
+    // the Rust backend never guesses from EDG's private enum layout.
+    if (value == static_cast<unsigned>(eok_vector_fill)) return 63;
+    if (value == static_cast<unsigned>(eok_vector_subscript)) return 64;
+    if (value == static_cast<unsigned>(eok_vector_eq)) return 65;
+    if (value == static_cast<unsigned>(eok_vector_ne)) return 66;
+    if (value == static_cast<unsigned>(eok_vector_gt)) return 67;
+    if (value == static_cast<unsigned>(eok_vector_lt)) return 68;
+    if (value == static_cast<unsigned>(eok_vector_ge)) return 69;
+    if (value == static_cast<unsigned>(eok_vector_le)) return 70;
+    if (value == static_cast<unsigned>(eok_vector_not)) return 71;
+    if (value == static_cast<unsigned>(eok_vector_land)) return 72;
+    if (value == static_cast<unsigned>(eok_vector_lor)) return 73;
+    if (value == static_cast<unsigned>(eok_vector_question)) return 74;
+#if C99_IL_EXTENSIONS_SUPPORTED
+    if (value == static_cast<unsigned>(eok_real_part)) return 75;
+    if (value == static_cast<unsigned>(eok_imag_part)) return 76;
+    if (value == static_cast<unsigned>(eok_xconj)) return 77;
+    if (value == static_cast<unsigned>(eok_jmultiply)) return 78;
+    if (value == static_cast<unsigned>(eok_jdivide)) return 79;
+    if (value == static_cast<unsigned>(eok_fjadd)) return 80;
+    if (value == static_cast<unsigned>(eok_jfadd)) return 81;
+    if (value == static_cast<unsigned>(eok_fjsubtract)) return 82;
+    if (value == static_cast<unsigned>(eok_jfsubtract)) return 83;
+#endif
   } else if (category == 4) {
     if (value == static_cast<unsigned>(tk_void)) return 4;
     if (value == static_cast<unsigned>(tk_integer)) return 1;
@@ -5639,6 +5771,14 @@ extern "C" unsigned edgcpp_codegen_kind(unsigned category, unsigned value)
     if (value == static_cast<unsigned>(tk_struct)) return 7;
     if (value == static_cast<unsigned>(tk_class)) return 8;
     if (value == static_cast<unsigned>(tk_union)) return 9;
+#if GNU_EXTENSIONS_ALLOWED && GNU_VECTOR_TYPES_ALLOWED
+    if (value == static_cast<unsigned>(tk_vector)) return 10;
+    if (value == static_cast<unsigned>(tk_scalable_vector)) return 13;
+#endif
+#if C99_IL_EXTENSIONS_SUPPORTED
+    if (value == static_cast<unsigned>(tk_complex)) return 11;
+    if (value == static_cast<unsigned>(tk_imaginary)) return 12;
+#endif
   } else if (category == 5) {
     // Dynamic-initializer kinds, normalized for the reference backend.
     // Only native dik_zero promises full-object zero initialization.

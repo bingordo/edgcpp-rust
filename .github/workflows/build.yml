@@ -1285,6 +1285,51 @@ jobs:
             done
           )
 
+      - name: M15 complex and GNU vector native GCC differential
+        working-directory: edgcpp-rust
+        env:
+          EDGCPP_SOURCE_DIR: ${{ github.workspace }}/edgcpp
+          EDGCPP_COMPILE_COMMANDS: ${{ github.workspace }}/edgcpp/build/gcc-release/compile_commands.json
+          EDGCPP_LIB_DIR: ${{ github.workspace }}/edgcpp/build/gcc-release/lib
+          EDGCPP_EDG_REVISION: ${{ env.EDG_SOURCE_SHA }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --features codegen --example codegen
+          cp tests/fixtures/m15_*.c ../edgcpp/build/gcc-release/
+          cp runtime/complex_runtime.c ../edgcpp/build/gcc-release/m15_complex_runtime.c
+          (
+            cd ../edgcpp/build/gcc-release
+            source environment.sh
+            if ! ../../../edgcpp-rust/target/debug/examples/codegen m15_complex.o --c11 --gcc m15_complex.c >m15_complex.log 2>&1; then
+              cat m15_complex.log
+              exit 1
+            fi
+            if ! ../../../edgcpp-rust/target/debug/examples/codegen m15_vector.o --c11 --gcc m15_vector.c >m15_vector.log 2>&1; then
+              cat m15_vector.log
+              exit 1
+            fi
+            nm -g --defined-only m15_complex.o | grep -q m15_cadd
+            nm -g --defined-only m15_vector.o | grep -q m15_vadd
+            gcc -std=c11 -O2 -Wall -Wextra -Werror m15_complex.c m15_complex_driver.c -o gcc_m15_complex
+            gcc -std=c11 -O2 -Wall -Wextra -Werror m15_complex.o m15_complex_runtime.c m15_complex_driver.c -o clif_m15_complex
+            ./gcc_m15_complex
+            ./clif_m15_complex
+            gcc -std=c11 -O2 -Wall -Wextra -Werror m15_vector.c m15_vector_driver.c -o gcc_m15_vector
+            gcc -std=c11 -O2 -Wall -Wextra -Werror m15_vector.o m15_vector_driver.c -o clif_m15_vector
+            ./gcc_m15_vector
+            ./clif_m15_vector
+            for source in m15_complex_bad_long_double.c m15_vector_bad_width.c m15_vector_bad_div.c; do
+              rm -f bad_m15.o bad_m15.log
+              if ../../../edgcpp-rust/target/debug/examples/codegen bad_m15.o --c11 --gcc "$source" >bad_m15.log 2>&1; then
+                echo "Unsupported complex/vector form unexpectedly compiled: $source"
+                exit 1
+              fi
+              grep -E 'complex|vector|unsupported|layout|EDG IL lowering failed|EDG reported compilation failure' bad_m15.log
+              test ! -e bad_m15.o
+            done
+          )
+
       - name: M14 checked FP data pointer SSA locals native GCC differential
         working-directory: edgcpp-rust
         env:
