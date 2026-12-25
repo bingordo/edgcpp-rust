@@ -1373,6 +1373,7 @@ static void emit_dynamic_init_identity(a_dynamic_init_ptr d,uint32_t context,
 struct constant_tree_owner {
   uint32_t symbol, position, context;
   std::string statement, expression;
+  std::string function;
 };
 static void emit_initializer_exec_roots(a_dynamic_init_ptr init,
     const constant_tree_owner &owner,const std::string &nested);
@@ -1419,9 +1420,25 @@ static edgcpp_field expression_integer_payload(an_expr_node_ptr node)
       ? native_integer_payload(node->variant.constant.ptr) : absent();
 }
 
+static bool initializer_address_leaf(a_constant_ptr c,uint32_t &symbol,
+    int64_t &offset,bool &routine);
 static bool emit_initializer_constant_node(a_constant_ptr c,
     const constant_tree_owner &owner,const std::string &path,const std::string &parent)
 {
+  if (c->kind==ck_address && owner.context==1 &&
+      !owner.function.empty() && !owner.statement.empty()) {
+    uint32_t symbol=0;
+    int64_t offset=0;
+    bool routine=false;
+    if (initializer_address_leaf(c,symbol,offset,routine)) {
+      const std::string key="aggregate:"+path;
+      if (routine)
+        emit_record(55,{txt(owner.function),txt(owner.statement),txt(key),num(symbol)});
+      else
+        emit_record(48,{txt(owner.function),txt(owner.statement),txt(key),
+                        num(symbol),signed_num(offset)});
+    }
+  }
   uint32_t family=0, flags=0;
   edgcpp_field payload=absent();
   std::size_t child_count=0;
@@ -2998,6 +3015,18 @@ static NativeSymbolAddress native_symbol_address(a_constant_ptr constant,
   return {id,delta,false};
 }
 
+static bool initializer_address_leaf(a_constant_ptr c,uint32_t &symbol,
+    int64_t &offset,bool &routine)
+{
+  if (c==nullptr || c->kind!=ck_address) return false;
+  const auto address=native_symbol_address(c,false);
+  if (address.symbol==0) return false;
+  symbol=address.symbol;
+  offset=address.offset;
+  routine=address.routine;
+  return true;
+}
+
 static void emit_expression_variant(an_expr_node_ptr node, uint32_t context,
     const std::string &function, const std::string &statement,
     uint32_t owner, uint32_t position, const std::string &path)
@@ -4052,7 +4081,7 @@ static void emit_statements(a_statement_ptr head, const std::string &function,
           (init->follows_an_exec_statement ? 1u : 0u) |
           (init->is_braced_initializer ? 2u : 0u);
       emit_dynamic_init_identity(init,1,0,path);
-      emit_initializer_constant_root(init,{current_dynamic_init_routine,0,1,path,""});
+      emit_initializer_constant_root(init,{current_dynamic_init_routine,0,1,path,"",function});
       emit_record(34, {txt(function), txt(path),
                        variable_symbol ? num(variable_symbol) : absent(),
                        num(static_cast<unsigned>(init->kind)),
@@ -5590,6 +5619,13 @@ extern "C" unsigned edgcpp_codegen_kind(unsigned category, unsigned value)
     // Dynamic-initializer kinds, normalized for the reference backend.
     // Only native dik_zero promises full-object zero initialization.
     if (value == static_cast<unsigned>(dik_zero)) return 1;
+    if (value == static_cast<unsigned>(dik_constant)) return 2;
+    if (value == static_cast<unsigned>(dik_expression)) return 3;
+    if (value == static_cast<unsigned>(dik_class_result_via_ctor)) return 4;
+    if (value == static_cast<unsigned>(dik_constructor)) return 5;
+    if (value == static_cast<unsigned>(dik_nonconstant_aggregate)) return 6;
+    if (value == static_cast<unsigned>(dik_bitwise_copy)) return 7;
+    if (value == static_cast<unsigned>(dik_lambda)) return 8;
   } else if (category == 6) {
     // Native variable init-kind witness (record 14) proves record 16 exists.
     if (value == static_cast<unsigned>(initk_dynamic)) return 1;

@@ -72,6 +72,10 @@ pub enum Expr {
     },
     /// Pack up to eight native bytes into one SysV INTEGER-class GPR.
     PackAggregate(u8, Box<Expr>),
+    /// Store a packed one-register C aggregate result into a stack temporary
+    /// and yield its address. Used by aggregate initialization and value uses
+    /// of calls returning small structs; never discards high source bytes.
+    MaterializeAggregate(u8, Box<Expr>),
     /// Typed native C bitfield access. Only exact overlapping bits are
     /// modified, and no adjacent byte outside the field is touched.
     LoadBitField(BitFieldLayout, Box<Expr>),
@@ -233,6 +237,7 @@ fn emit_expr(
         Expr::PostQualified(..) | Expr::CompoundQualified(..) |
         Expr::AtomicCompareExchange {..} |
         Expr::PackAggregate(..) |
+        Expr::MaterializeAggregate(..) |
         Expr::LoadBitField(..) | Expr::StoreBitField(..) |
         Expr::CompoundBitField(..) | Expr::PostBitField(..) |
         Expr::CopyBytes(..) |
@@ -505,7 +510,8 @@ fn contains_local_write(expr: &Expr) -> bool {
             contains_local_write(a) || contains_local_write(b),
         Expr::Normalize(_, a) | Expr::LoadAddress(_,a) |
         Expr::LoadQualified(_,_,a) |
-        Expr::PackAggregate(_,a) | Expr::LoadBitField(_,a) => contains_local_write(a),
+        Expr::PackAggregate(_,a) | Expr::MaterializeAggregate(_,a) |
+        Expr::LoadBitField(_,a) => contains_local_write(a),
         Expr::PointerOffset(a,b,_) => contains_local_write(a) || contains_local_write(b),
         Expr::Neg(a) => contains_local_write(a),
         Expr::Constant(_) | Expr::Parameter(_) | Expr::Local(_) |
