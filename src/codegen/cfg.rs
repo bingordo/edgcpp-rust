@@ -3725,7 +3725,7 @@ impl OffsetValue {
     }
 }
 
-fn offsetof_pointer_element_type(
+pub(super) fn offsetof_pointer_element_type(
     il: &Il, ty: crate::TypeId,
 ) -> Result<crate::TypeId, CodegenError> {
     let ty = canonical_abi_type(il, ty)?;
@@ -3739,18 +3739,21 @@ fn offsetof_pointer_element_type(
     canonical_abi_type(il, element)
 }
 
-fn offsetof_field<'a>(
-    il: &'a Il, owner: crate::TypeId, member: ExpressionId, graph: &Graph,
-) -> Result<(&'a crate::RecordField, i64), CodegenError> {
+pub(super) fn offsetof_field_designator(
+    graph: &Graph, member: ExpressionId,
+) -> Result<crate::SymbolId, CodegenError> {
     let node = graph.expression(member)
         .ok_or_else(|| invalid("offsetof field designator missing"))?;
     if semantic(2, node.data.kind) != 5 || !node.operands.is_empty() {
         return Err(invalid("offsetof selector requires an EDG field designator"));
     }
-    let symbol = node.data.symbol_id
-        .ok_or_else(|| invalid("offsetof field designator lacks symbol"))?;
-    let owner = canonical_abi_type(il, owner)?;
-    let fields = checked_record_fields(il, owner)?;
+    node.data.symbol_id
+        .ok_or_else(|| invalid("offsetof field designator lacks symbol"))
+}
+
+pub(super) fn offsetof_record_field<'a>(
+    fields: Vec<&'a crate::RecordField>, symbol: crate::SymbolId,
+) -> Result<(&'a crate::RecordField, i64), CodegenError> {
     let field = fields.into_iter().find(|field| field.symbol == symbol)
         .ok_or_else(|| invalid("offsetof field is not in the selected record"))?;
     if field.name.is_empty() {
@@ -3762,6 +3765,15 @@ fn offsetof_field<'a>(
     let offset = i64::try_from(field.byte_offset)
         .map_err(|_| invalid("offsetof field offset exceeds signed 64-bit"))?;
     Ok((field, offset))
+}
+
+fn offsetof_field<'a>(
+    il: &'a Il, owner: crate::TypeId, member: ExpressionId, graph: &Graph,
+) -> Result<(&'a crate::RecordField, i64), CodegenError> {
+    let symbol = offsetof_field_designator(graph, member)?;
+    let owner = canonical_abi_type(il, owner)?;
+    let fields = checked_record_fields(il, owner)?;
+    offsetof_record_field(fields, symbol)
 }
 
 fn offsetof_lvalue(
