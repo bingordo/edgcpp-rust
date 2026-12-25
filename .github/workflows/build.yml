@@ -1095,7 +1095,7 @@ jobs:
               exit 1
             fi
             readelf -s edg_m14_own_fp_globals_tls.o | grep -q 'TLS.*m14_tls_zero'
-            for source in m14_fp_zero_owned_globals_bad_volatile.c m14_fp_zero_owned_globals_bad_alias.c; do
+            for source in m14_fp_zero_owned_globals_bad_volatile.c; do
               rm -f bad_fp_own_data.o bad_fp_own_data.log
               if ../../../edgcpp-rust/target/debug/examples/codegen bad_fp_own_data.o --c11 "$source" >bad_fp_own_data.log 2>&1; then
                 echo "Unsupported FP owned data behavior unexpectedly compiled: $source"

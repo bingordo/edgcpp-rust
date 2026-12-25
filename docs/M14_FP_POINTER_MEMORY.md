@@ -70,12 +70,16 @@ indices, mismatched F32/F64 store classes and implicit RHS conversion.
 
 ## Remaining gaps
 
-This is **not** general address-taken FP local or global memory support.
-Local data-pointer variables, `&local`, arbitrary pointer arithmetic,
-subscript/aggregate field lvalues, qualified/atomic memory,
-pointer-to-pointer aliases, pointer values returned/passed through
-indirect callees, explicit global initialization images and general
-pointer provenance/lifetimes still require distinct implementation.
+Source-owned address formation for checked F32/F64 globals, TLS,
+function-local statics and automatic locals, pointer locals/formals,
+indexed accesses and compound updates are handled by the follow-on
+checked storage slices documented in
+[M14_FP_GLOBAL_STORAGE](M14_FP_GLOBAL_STORAGE.md) and
+[M14_FP_ADDRESS_TAKEN_LOCALS](M14_FP_ADDRESS_TAKEN_LOCALS.md).
+Arbitrary pointer arithmetic, aggregate field lvalues, qualified/atomic
+memory, pointer-to-pointer aliases, pointer values returned or passed
+through calls, dynamic/guard-based initialization and general pointer
+provenance/lifetimes still require distinct implementation.
 
 The broader [M14 completion checklist #60](https://github.com/bingordo/edgcpp-rust/issues/60)
 also tracks C INTEGER/FP conversions and side effects, exceptional-value

@@ -82,8 +82,12 @@ pub enum PointerSource {
     Parameter(usize),
     Local(usize),
     /// Native &x for a checked, stack-backed FP local. Never a computed
-    /// address, global, parameter address, or escaping pointer.
+    /// address, parameter address, or escaping pointer.
     AddressedLocal(usize),
+    /// Native source-owned address of a checked file-scope, TLS, or
+    /// function-local static F32/F64 object. The symbol is the native
+    /// storage identity; no name-based or integer-derived address exists.
+    AddressedGlobal {symbol:crate::SymbolId, ty:FloatType},
 }
 /// Signed/unsigned native integer source allowed as an FP pointer index.
 /// Only direct INTEGER formals and exact EDG constants are authorized.
@@ -93,6 +97,16 @@ pub enum FpIndex {
     /// A definitely initialized, checked I32/I64 C automatic SSA index.
     Local {local:usize,ty:ScalarType},
     Constant {bits:u64,ty:ScalarType},
+}
+/// Checked scalar FP storage target of a compound or increment update.
+/// Direct locals/globals and indirect pointer/indexed destinations are
+/// resolved through native EDG symbol and expression provenance only.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub enum FloatPlace {
+    Local(usize),
+    Global(crate::SymbolId),
+    Pointer(PointerSource),
+    Indexed {pointer:PointerSource, index:FpIndex},
 }
 /// Side-effect-free, exact native INTEGER values allowed for automatic
 /// 32/64-bit SSA locals, not general C integer expression trees.
@@ -166,6 +180,24 @@ pub enum FloatExpr {
     /// Native C p[i] (or i[p]) through a verified FP pointer and a direct
     /// signed/unsigned I32/I64 index. Emit real memory, never an SSA alias.
     LoadIndexed {pointer:PointerSource,index:FpIndex,ty:FloatType},
+    /// C `lvalue op= value` (or ++/--). The lvalue address is formed once,
+    /// the old value is loaded through ordinary memory/SSA state, the RHS is
+    /// evaluated once, and a converted typed store is emitted. Returns the
+    /// new value converted to `ty`.
+    CompoundStore {
+        place:FloatPlace,
+        ty:FloatType,
+        op:super::CCompoundOp,
+        value:Box<Self>,
+    },
+    /// C prefix/postfix ++/-- on checked scalar FP storage. Returns the old
+    /// value for postfix and the updated value for prefix.
+    UpdateStore {
+        place:FloatPlace,
+        ty:FloatType,
+        delta:i8,
+        postfix:bool,
+    },
     Constant32(u32),
     Constant64(u64),
     Neg(Box<Self>),
@@ -240,6 +272,9 @@ pub enum FloatStmt {
         pointer_type:crate::TypeId,
         source:PointerSource,
     },
+    /// A source expression statement whose value is discarded. Only checked
+    /// side-effectful forms (compound/update storage or calls) are lowered.
+    Eval(FloatExpr),
     Return(FloatExpr),
     /// EDG-verified conversion of an FP expression to a native C INTEGER
     /// return class. Out-of-range/NaN are undefined in C and not normalized.
@@ -296,7 +331,8 @@ fn pointer_source_type(
             Some(ScalarType::FunctionPointer(ty))=>Ok(*ty),
             _=>Err(reject("call target is not a checked pointer local")),
         },
-        PointerSource::AddressedLocal(_)=>
+        PointerSource::AddressedLocal(_)|
+        PointerSource::AddressedGlobal {..}=>
             Err(reject("address of FP object is not a C callable pointer")),
     }
 }
@@ -316,6 +352,7 @@ fn data_pointer_source_type(
             Some(ScalarType::StackFloat(t))=>Ok(*t),
             _=>Err(reject("address-of FP local has no checked stack object")),
         },
+        PointerSource::AddressedGlobal {ty,..}=>Ok(ty),
     }
 }
 fn checked_fp_index(
@@ -350,9 +387,10 @@ fn emit_fp_index_address(
     fb:&mut FunctionBuilder<'_>,
     params:&[Value],params_ty:&[ScalarType],
     locals:&[Variable],locals_ty:&[ScalarType],
+    global_refs:&FpGlobalRefs,
 )->Result<Value,CodegenError> {
     let src=checked_fp_index(index,params_ty,locals_ty)?;
-    let base=emit_data_pointer_source(pointer,fb,params,params_ty,locals,locals_ty,ty)?;
+    let base=emit_data_pointer_source(pointer,fb,params,params_ty,locals,locals_ty,ty,global_refs)?;
     let index_value=match index {
         FpIndex::Parameter {parameter,..}=>*params.get(*parameter)
             .ok_or_else(||reject("FP INTEGER index formal has no ABI value"))?,
@@ -376,7 +414,7 @@ fn check_pointer_source_reads(
     src:PointerSource,defined:&[bool],
 )->Result<(),CodegenError> {
     match src {
-        PointerSource::Parameter(_)=>Ok(()),
+        PointerSource::Parameter(_)|PointerSource::AddressedGlobal {..}=>Ok(()),
         PointerSource::Local(n)|PointerSource::AddressedLocal(n)
             if defined.get(n).copied()==Some(true)=>Ok(()),
         PointerSource::Local(_)|PointerSource::AddressedLocal(_)=>
@@ -387,6 +425,7 @@ fn emit_data_pointer_source(
     src:PointerSource,fb:&mut FunctionBuilder<'_>,
     params:&[Value],params_ty:&[ScalarType],locals:&[Variable],
     locals_ty:&[ScalarType],required:FloatType,
+    global_refs:&FpGlobalRefs,
 )->Result<Value,CodegenError> {
     if data_pointer_source_type(src,params_ty,locals_ty)?!=required {
         return Err(reject("FP pointer SSA source has wrong native pointee"));
@@ -397,6 +436,17 @@ fn emit_data_pointer_source(
         PointerSource::Local(n)|PointerSource::AddressedLocal(n)=>
             locals.get(n).map(|var|fb.use_var(*var))
                 .ok_or_else(||reject("FP data pointer local/addressed object has no slot")),
+        PointerSource::AddressedGlobal {symbol,ty}=>{
+            if ty!=required {
+                return Err(reject("FP addressed global pointer type mismatch"));
+            }
+            let (data,actual)=*global_refs.get(&symbol).ok_or_else(||
+                reject("FP addressed global has no verified data symbol"))?;
+            if actual!=required {
+                return Err(reject("FP addressed global native type mismatch"));
+            }
+            Ok(fb.ins().global_value(types::I64,data))
+        }
     }
 }
 fn emit_pointer_source(
@@ -412,7 +462,8 @@ fn emit_pointer_source(
             reject("call pointer formal has no physical ABI value")),
         PointerSource::Local(n)=>locals.get(n).map(|var|fb.use_var(*var))
             .ok_or_else(||reject("call pointer local has no SSA variable")),
-        PointerSource::AddressedLocal(_)=>
+        PointerSource::AddressedLocal(_)|
+        PointerSource::AddressedGlobal {..}=>
             Err(reject("addressed FP object cannot be a callable target")),
     }
 }
@@ -647,6 +698,29 @@ fn expression_type(
     debug_assert_eq!(types.len(),1);
     Ok(types.pop().expect("visited root expression"))
 }
+fn checked_float_place_type(
+    place:&FloatPlace,ty:FloatType,params:&[ScalarType],locals:&[ScalarType],
+)->Result<(),CodegenError> {
+    match place {
+        FloatPlace::Local(n)=>match locals.get(*n) {
+            Some(ScalarType::Float(t)|ScalarType::StackFloat(t)) if *t==ty=>Ok(()),
+            _=>Err(reject("FP compound/update local storage type mismatch")),
+        },
+        FloatPlace::Global(_)=>Ok(()),
+        FloatPlace::Pointer(pointer)=>{
+            if data_pointer_source_type(*pointer,params,locals)?!=ty {
+                Err(reject("FP compound/update pointer pointee mismatch"))
+            } else {Ok(())}
+        }
+        FloatPlace::Indexed {pointer,index}=>{
+            if data_pointer_source_type(*pointer,params,locals)?!=ty {
+                return Err(reject("FP compound/update indexed pointee mismatch"));
+            }
+            checked_fp_index(index,params,locals)?;
+            Ok(())
+        }
+    }
+}
 fn expression_leaf_type(
     expr:&FloatExpr,params:&[ScalarType],locals:&[ScalarType],
 )->Result<FloatType,CodegenError> {
@@ -699,6 +773,23 @@ fn expression_leaf_type(
             checked_fp_index(index,params,locals)?;
             Ok(*ty)
         },
+        CompoundStore {place,ty,op,value}=>{
+            checked_float_place_type(place,*ty,params,locals)?;
+            if !matches!(op,
+                super::CCompoundOp::Add|super::CCompoundOp::Sub|
+                super::CCompoundOp::Mul|super::CCompoundOp::Div) {
+                return Err(reject("unsupported compound operator for FP storage"));
+            }
+            expression_type(value,params,locals)?;
+            Ok(*ty)
+        }
+        UpdateStore {place,ty,delta,..}=>{
+            checked_float_place_type(place,*ty,params,locals)?;
+            if !matches!(*delta,1|-1) {
+                return Err(reject("FP increment/decrement delta must be +/-1"));
+            }
+            Ok(*ty)
+        }
         Constant32(_)=>Ok(FloatType::F32),
         Constant64(_)=>Ok(FloatType::F64),
         Call {..}|CallExternal {..}|CallIndirect {..}|Neg(_)|Add(..)|
@@ -839,7 +930,7 @@ fn emit_expr(
                     pending.push(Task::Visit(&condition.right));
                     pending.push(Task::Visit(&condition.left));
                 }
-                _=>results.push(emit_fp_leaf(expr,fb,params,params_ty,locals,locals_ty,global_refs)?),
+                _=>results.push(emit_fp_leaf(expr,fb,params,params_ty,locals,locals_ty,refs,global_refs)?),
             },
             Task::Negate=>{
                 let (v,t)=results.pop().expect("visited negation operand");
@@ -934,10 +1025,75 @@ fn emit_expr(
     debug_assert!(call_values.is_empty());
     Ok(results.pop().expect("visited root expression"))
 }
+enum FpPlaceAccess {
+    Ssa(Variable),
+    Memory(Value),
+}
+fn emit_float_place(
+    place:&FloatPlace,ty:FloatType,fb:&mut FunctionBuilder<'_>,
+    params:&[Value],params_ty:&[ScalarType],
+    locals:&[Variable],locals_ty:&[ScalarType],
+    global_refs:&FpGlobalRefs,
+)->Result<FpPlaceAccess,CodegenError> {
+    match place {
+        FloatPlace::Local(n)=>{
+            let var=*locals.get(*n).ok_or_else(||
+                reject("FP compound/update local missing SSA slot"))?;
+            match locals_ty.get(*n) {
+                Some(ScalarType::Float(t)) if *t==ty=>Ok(FpPlaceAccess::Ssa(var)),
+                Some(ScalarType::StackFloat(t)) if *t==ty=>
+                    Ok(FpPlaceAccess::Memory(fb.use_var(var))),
+                _=>Err(reject("FP compound/update local storage type mismatch")),
+            }
+        }
+        FloatPlace::Global(symbol)=>{
+            let (data,actual)=*global_refs.get(symbol).ok_or_else(||
+                reject("FP compound/update global lacks verified data symbol"))?;
+            if actual!=ty {
+                return Err(reject("FP compound/update global native type mismatch"));
+            }
+            Ok(FpPlaceAccess::Memory(fb.ins().global_value(types::I64,data)))
+        }
+        FloatPlace::Pointer(pointer)=>Ok(FpPlaceAccess::Memory(
+            emit_data_pointer_source(*pointer,fb,params,params_ty,locals,locals_ty,
+                ty,global_refs)?)),
+        FloatPlace::Indexed {pointer,index}=>Ok(FpPlaceAccess::Memory(
+            emit_fp_index_address(*pointer,index,ty,fb,params,params_ty,locals,locals_ty,
+                global_refs)?)),
+    }
+}
+fn load_fp_place(
+    access:&FpPlaceAccess,ty:FloatType,fb:&mut FunctionBuilder<'_>,
+)->Value {
+    match access {
+        FpPlaceAccess::Ssa(var)=>fb.use_var(*var),
+        FpPlaceAccess::Memory(address)=>
+            fb.ins().load(ty.machine(),MemFlags::new(),*address,0),
+    }
+}
+fn store_fp_place(
+    access:&FpPlaceAccess,fb:&mut FunctionBuilder<'_>,value:Value,
+) {
+    match access {
+        FpPlaceAccess::Ssa(var)=>{fb.def_var(*var,value);},
+        FpPlaceAccess::Memory(address)=>{
+            fb.ins().store(MemFlags::new(),value,*address,0);
+        }
+    }
+}
+fn convert_fp_value(
+    fb:&mut FunctionBuilder<'_>,value:Value,from:FloatType,to:FloatType,
+)->Value {
+    match (from,to) {
+        (FloatType::F32,FloatType::F64)=>fb.ins().fpromote(types::F64,value),
+        (FloatType::F64,FloatType::F32)=>fb.ins().fdemote(types::F32,value),
+        _=>value,
+    }
+}
 fn emit_fp_leaf(
     expr:&FloatExpr,fb:&mut FunctionBuilder<'_>,params:&[Value],
     params_ty:&[ScalarType],locals:&[Variable],locals_ty:&[ScalarType],
-    global_refs:&FpGlobalRefs,
+    refs:&HashMap<String,FuncRef>,global_refs:&FpGlobalRefs,
 )->Result<(Value,FloatType),CodegenError> {
     use FloatExpr::*;
     let result=match expr {
@@ -1013,12 +1169,12 @@ fn emit_fp_leaf(
         }
         LoadPointerLocal {local,ty}=>{
             let ptr=emit_data_pointer_source(PointerSource::Local(*local),fb,
-                params,params_ty,locals,locals_ty,*ty)?;
+                params,params_ty,locals,locals_ty,*ty,global_refs)?;
             (fb.ins().load(ty.machine(),MemFlags::new(),ptr,0),*ty)
         }
         LoadIndexed {pointer,index,ty}=>{
             let ptr=emit_fp_index_address(*pointer,index,*ty,fb,
-                params,params_ty,locals,locals_ty)?;
+                params,params_ty,locals,locals_ty,global_refs)?;
             (fb.ins().load(ty.machine(),MemFlags::new(),ptr,0),*ty)
         }
         ExternalGlobal {symbol,ty}=>{
@@ -1032,6 +1188,45 @@ fn emit_fp_leaf(
             let address=fb.ins().global_value(types::I64,data);
             (fb.ins().load(ty.machine(),MemFlags::new(),address,0),*ty)
         }
+        CompoundStore {place,ty,op,value}=>{
+            let access=emit_float_place(place,*ty,fb,params,params_ty,locals,locals_ty,
+                global_refs)?;
+            let old=load_fp_place(&access,*ty,fb);
+            let (rhs,rhs_ty)=emit_expr(value,fb,params,params_ty,locals,locals_ty,
+                refs,global_refs)?;
+            let compute_ty=match (*ty,rhs_ty) {
+                (FloatType::F64,_)|(_,FloatType::F64)=>FloatType::F64,
+                _=>FloatType::F32,
+            };
+            let old=convert_fp_value(fb,old,*ty,compute_ty);
+            let rhs=convert_fp_value(fb,rhs,rhs_ty,compute_ty);
+            let computed=match op {
+                super::CCompoundOp::Add=>fb.ins().fadd(old,rhs),
+                super::CCompoundOp::Sub=>fb.ins().fsub(old,rhs),
+                super::CCompoundOp::Mul=>fb.ins().fmul(old,rhs),
+                super::CCompoundOp::Div=>fb.ins().fdiv(old,rhs),
+                _=>return Err(reject("unsupported compound operator for FP storage")),
+            };
+            let converted=convert_fp_value(fb,computed,compute_ty,*ty);
+            store_fp_place(&access,fb,converted);
+            (converted,*ty)
+        }
+        UpdateStore {place,ty,delta,postfix}=>{
+            let access=emit_float_place(place,*ty,fb,params,params_ty,locals,locals_ty,
+                global_refs)?;
+            let old=load_fp_place(&access,*ty,fb);
+            let one=match ty {
+                FloatType::F32=>fb.ins().f32const(Ieee32::with_bits(1.0f32.to_bits())),
+                FloatType::F64=>fb.ins().f64const(Ieee64::with_bits(1.0f64.to_bits())),
+            };
+            let next=match *delta {
+                1=>fb.ins().fadd(old,one),
+                -1=>fb.ins().fsub(old,one),
+                _=>return Err(reject("FP increment/decrement delta must be +/-1")),
+            };
+            store_fp_place(&access,fb,next);
+            (if *postfix {old} else {next},*ty)
+        }
         Constant32(bits)=>(fb.ins().f32const(Ieee32::with_bits(*bits)),FloatType::F32),
         Constant64(bits)=>(fb.ins().f64const(Ieee64::with_bits(*bits)),FloatType::F64),
         Call {..}|CallExternal {..}|CallIndirect {..}|Neg(_)|Convert(..)|
@@ -1041,6 +1236,26 @@ fn emit_fp_leaf(
 }
 /// Reject uninitialized local reads before passing values to Cranelift.
 /// No source expression may observe an undefined local, even speculatively.
+fn check_float_place_reads(
+    place:&FloatPlace,defined:&[bool],
+)->Result<(),CodegenError> {
+    let initialized=|n:usize|defined.get(n).copied().unwrap_or(false);
+    match place {
+        FloatPlace::Local(n) if !initialized(*n)=>
+            Err(reject("FP compound/update reads uninitialized FP local")),
+        FloatPlace::Global(_)|FloatPlace::Local(_)=>Ok(()),
+        FloatPlace::Pointer(pointer)=>check_pointer_source_reads(*pointer,defined),
+        FloatPlace::Indexed {pointer,index}=>{
+            check_pointer_source_reads(*pointer,defined)?;
+            if let FpIndex::Local {local,..}=index {
+                if !initialized(*local) {
+                    return Err(reject("FP compound/update reads uninitialized INTEGER local"));
+                }
+            }
+            Ok(())
+        }
+    }
+}
 fn check_local_reads(expr:&FloatExpr,defined:&[bool])->Result<(),CodegenError> {
     use FloatExpr::*;
     enum Task<'a> {
@@ -1074,6 +1289,11 @@ fn check_local_reads(expr:&FloatExpr,defined:&[bool])->Result<(),CodegenError> {
                         }
                     }
                 }
+                CompoundStore {place,value,..}=>{
+                    check_float_place_reads(place,defined)?;
+                    pending.push(Task::Expr(value));
+                }
+                UpdateStore {place,..}=>check_float_place_reads(place,defined)?,
                 Local(_)|Parameter(_)|IntegerParameterCast {..}|
                 IntegerConstantCast {..}|IntegerLocalCast {..}|
                 ExternalGlobal {..}|LoadPointerParameter {..}|LoadPointerLocal {..}|
@@ -1290,6 +1510,11 @@ fn check_fp_statements(
                         return Err(reject("FP assignment has an unconverted type"));
                     }
                     defined[*n]=true;
+                    next=Some(defined);
+                }
+                FloatStmt::Eval(expr)=>{
+                    check_local_reads(expr,&defined)?;
+                    expression_type(expr,&f.parameters,&f.locals)?;
                     next=Some(defined);
                 }
                 FloatStmt::Return(expr)=>{
@@ -1539,7 +1764,7 @@ fn emit_fp_statements(
                     }
                     FloatStmt::StoreIndexed {pointer,index,ty,value}=>{
                         let address=emit_fp_index_address(*pointer,index,*ty,fb,
-                            params,params_ty,locals,locals_ty)?;
+                            params,params_ty,locals,locals_ty,global_refs)?;
                         let (value,actual)=emit_expr(value,fb,params,params_ty,
                             locals,locals_ty,refs,global_refs)?;
                         if actual!=*ty {return Err(reject("indexed FP store RHS class mismatch"));}
@@ -1547,14 +1772,14 @@ fn emit_fp_statements(
                     }
                     FloatStmt::AssignDataPointer {local,ty,source}=>{
                         let value=emit_data_pointer_source(*source,fb,
-                            params,params_ty,locals,locals_ty,*ty)?;
+                            params,params_ty,locals,locals_ty,*ty,global_refs)?;
                         let var=*locals.get(*local).ok_or_else(||
                             reject("FP data pointer local has no SSA slot"))?;
                         fb.def_var(var,value);
                     }
                     FloatStmt::StorePointerLocal {local,ty,value}=>{
                         let pointer=emit_data_pointer_source(PointerSource::Local(*local),fb,
-                            params,params_ty,locals,locals_ty,*ty)?;
+                            params,params_ty,locals,locals_ty,*ty,global_refs)?;
                         let (v,actual)=emit_expr(value,fb,params,params_ty,locals,locals_ty,
                             refs,global_refs)?;
                         if actual!=*ty {return Err(reject("FP data pointer store needs conversion"));}
@@ -1590,6 +1815,9 @@ fn emit_fp_statements(
                     }
                     FloatStmt::Assign(n,expr)=>{
                         emit_fp_assignment(*n,expr,fb,params,params_ty,locals,locals_ty,refs,global_refs)?;
+                    }
+                    FloatStmt::Eval(expr)=>{
+                        let _=emit_expr(expr,fb,params,params_ty,locals,locals_ty,refs,global_refs)?;
                     }
                     FloatStmt::Return(expr)=>{
                         let (v,_)=emit_expr(expr,fb,params,params_ty,locals,locals_ty,refs,global_refs)?;
@@ -1844,6 +2072,21 @@ struct FpReferences<'a> {
     functions:std::collections::HashSet<&'a str>,
     globals:std::collections::HashSet<crate::SymbolId>,
 }
+fn record_pointer_globals(pointer:&PointerSource,references:&mut FpReferences) {
+    if let PointerSource::AddressedGlobal {symbol,..}=pointer {
+        references.globals.insert(*symbol);
+    }
+}
+fn record_place_globals(place:&FloatPlace,references:&mut FpReferences) {
+    match place {
+        FloatPlace::Local(_)=>{},
+        FloatPlace::Global(symbol)=>{references.globals.insert(*symbol);},
+        FloatPlace::Pointer(pointer)=>
+            record_pointer_globals(pointer,references),
+        FloatPlace::Indexed {pointer,..}=>
+            record_pointer_globals(pointer,references),
+    }
+}
 /// Prevalidate all source-authorized external prototypes before ELF emission.
 fn validate_fp_calls_stmts<'a>(
     stmts:&'a [FloatStmt],
@@ -1899,7 +2142,10 @@ fn validate_fp_calls_stmts<'a>(
                     references.functions.insert(callee.as_str());
                     push_args(&mut pending,arguments);
                 }
-                FloatExpr::CallIndirect {arguments,..}=>push_args(&mut pending,arguments),
+                FloatExpr::CallIndirect {pointer,arguments,..}=>{
+                    record_pointer_globals(pointer,&mut references);
+                    push_args(&mut pending,arguments);
+                }
                 FloatExpr::Conditional {condition,yes,no}=>{
                     pending.push(Task::Expr(no));
                     pending.push(Task::Expr(yes));
@@ -1912,11 +2158,18 @@ fn validate_fp_calls_stmts<'a>(
                     pending.push(Task::Expr(a));
                 }
                 FloatExpr::ExternalGlobal {symbol,..}=>{references.globals.insert(*symbol);}
+                FloatExpr::LoadIndexed {pointer,..}=>
+                    record_pointer_globals(pointer,&mut references),
+                FloatExpr::CompoundStore {place,value,..}=>{
+                    record_place_globals(place,&mut references);
+                    pending.push(Task::Expr(value));
+                }
+                FloatExpr::UpdateStore {place,..}=>
+                    record_place_globals(place,&mut references),
                 FloatExpr::Parameter(_)|FloatExpr::IntegerParameterCast {..}|
                 FloatExpr::IntegerConstantCast {..}|FloatExpr::IntegerLocalCast {..}|
                 FloatExpr::Local(_)|
                 FloatExpr::LoadPointerParameter {..}|FloatExpr::LoadPointerLocal {..}|
-                FloatExpr::LoadIndexed {..}|
                 FloatExpr::Constant32(_)|FloatExpr::Constant64(_)=>{},
             },
             Task::Stmts(stmts)=>{
@@ -1924,14 +2177,19 @@ fn validate_fp_calls_stmts<'a>(
                 if !tail.is_empty() {pending.push(Task::Stmts(tail));}
                 match stmt {
                     FloatStmt::Assign(_,e)|FloatStmt::Return(e)|
-                    FloatStmt::ReturnInteger(e,_)=>pending.push(Task::Expr(e)),
+                    FloatStmt::ReturnInteger(e,_)|FloatStmt::Eval(e)=>
+                        pending.push(Task::Expr(e)),
                     FloatStmt::StoreGlobal {symbol,value,..}=>{
                         references.globals.insert(*symbol);
                         pending.push(Task::Expr(value));
                     }
+                    FloatStmt::StoreIndexed {pointer,value,..}=>{
+                        record_pointer_globals(pointer,&mut references);
+                        pending.push(Task::Expr(value));
+                    }
                     FloatStmt::StorePointerParameter {value,..}|
-                    FloatStmt::StorePointerLocal {value,..}|
-                    FloatStmt::StoreIndexed {value,..}=>pending.push(Task::Expr(value)),
+                    FloatStmt::StorePointerLocal {value,..}=>
+                        pending.push(Task::Expr(value)),
                     FloatStmt::ReturnIndirectInteger {arguments,..}=>push_args(&mut pending,arguments),
                     FloatStmt::IfReturn(cond,yes,no)=>{
                         pending.push(Task::Expr(no));
@@ -1963,7 +2221,10 @@ fn validate_fp_calls_stmts<'a>(
                         if let Some(cond)=condition {pending.push(Task::Cond(cond));}
                         pending.push(Task::Stmts(init));
                     }
-                    FloatStmt::AssignPointer {..}|FloatStmt::AssignDataPointer {..}|
+                    FloatStmt::AssignDataPointer {source,..}=>
+                        record_pointer_globals(source,&mut references),
+                    FloatStmt::AssignPointer {source,..}=>
+                        record_pointer_globals(source,&mut references),
                     FloatStmt::AssignInteger {..}|
                     FloatStmt::Break|FloatStmt::Continue=>{},
                 }
@@ -2165,6 +2426,70 @@ fn checked_float_layout(bits:u8,bytes:u64,alignment:u64)->Result<FloatType,Codeg
         _=>Err(reject("EDG FP width/alignment does not match x86-64 SysV")),
     }
 }
+/// Validate that a checked FP global/TLS/static-local object is in scope for
+/// the current routine. Ownership comes from checked native metadata only.
+fn checked_fp_global_in_routine(
+    ctx:&FpSourceCtx<'_>,symbol:crate::SymbolId,ty:FloatType,
+)->Result<(),CodegenError> {
+    let (_,actual,_,_,_)=ctx.metadata.global(symbol)?;
+    if actual!=ty {
+        return Err(reject("FP addressed global pointee type mismatch"));
+    }
+    let storage=super::checked_global_storage(ctx.metadata.il,symbol)?;
+    if storage.local_static {
+        let mut owners=ctx.metadata.il.static_local_owners.iter()
+            .filter(|owner|owner.symbol==symbol);
+        let owner=owners.next().ok_or_else(||
+            reject("FP function-local static lacks native owner"))?;
+        if owners.next().is_some() {
+            return Err(reject("FP function-local static has ambiguous native owner"));
+        }
+        if owner.routine!=ctx.routine {
+            return Err(reject("FP function-local static referenced outside owning routine"));
+        }
+    }
+    Ok(())
+}
+fn constant_address_proof<'a>(
+    il:&'a Il,function:&str,statement_path:&str,path:&str,
+)->Result<&'a crate::ConstantAddress,CodegenError> {
+    let mut matches=il.constant_addresses.iter().filter(|address|
+        address.function==function && address.statement_path==statement_path &&
+        address.path==path);
+    let proof=matches.next().ok_or_else(||
+        reject("FP address-of object lacks native constant address proof"))?;
+    if matches.next().is_some() {
+        return Err(reject("ambiguous native FP constant address proof"));
+    }
+    Ok(proof)
+}
+fn pointer_source_from_addressed_object(
+    ctx:&FpSourceCtx<'_>,symbol:crate::SymbolId,byte_offset:i64,ty:FloatType,
+)->Result<PointerSource,CodegenError> {
+    if byte_offset!=0 {
+        return Err(reject("FP address-of object has unsupported byte offset"));
+    }
+    let in_params=ctx.params.contains_key(&symbol);
+    let local=ctx.locals.get(&symbol).copied();
+    let global=ctx.metadata.global_variables.contains_key(&symbol);
+    match (in_params,local,global) {
+        (true,..)=>
+            Err(reject("address-of FP formal storage is unsupported")),
+        (false,Some(index),false)=>{
+            if ctx.local_types[index]!=ScalarType::StackFloat(ty) {
+                return Err(reject("address-of FP local is not memory-backed"));
+            }
+            Ok(PointerSource::AddressedLocal(index))
+        }
+        (false,None,true)=>{
+            checked_fp_global_in_routine(ctx,symbol,ty)?;
+            Ok(PointerSource::AddressedGlobal {symbol,ty})
+        }
+        (false,Some(_),true)=>
+            Err(reject("ambiguous FP address-of object storage identity")),
+        _=>Err(reject("address-of FP object is not a checked local or global")),
+    }
+}
 /// Resolve a direct checked pointer formal. No computed addresses, local
 /// pointer variables, casts or other memory provenance are accepted.
 /// Source-owned direct C data pointer variable, only a formal or a checked
@@ -2175,12 +2500,26 @@ fn source_fp_data_pointer_value(
 )->Result<PointerSource,CodegenError> {
     let expr=ctx.graph.expression(id).ok_or_else(||
         reject("FP data pointer expression has no source identity"))?;
-    // EDG native &local (op 43) is valid only for an automatic F32/F64
-    // object which was selected for stack-backed storage from the
-    // complete source expression graph. Never infer a computed address.
+    // EDG folds source-owned `&global` into a ck_address constant with a
+    // separate native record 48 proof keyed by the exact expression path.
+    if expr.data.constant_kind.is_some() {
+        if !expr.operands.is_empty() {
+            return Err(reject("FP address constant cannot carry operands"));
+        }
+        if ctx.metadata.data_pointer(expr.data.type_id.ok_or_else(||
+            reject("FP address constant lacks native pointer type"))?)?!=ty {
+            return Err(reject("FP address constant pointer pointee mismatch"));
+        }
+        let proof=constant_address_proof(ctx.metadata.il,
+            &expr.data.function,&expr.data.statement_path,&expr.data.path)?;
+        return pointer_source_from_addressed_object(
+            ctx,proof.symbol,proof.byte_offset,ty);
+    }
+    // EDG native &object (op 43) for a checked automatic or
+    // global/TLS/static-local F32/F64 object. Never infer a computed address.
     if super::semantic(2,expr.data.kind)==3 &&
         expr.data.operator.is_some_and(|op|super::semantic(3,op)==43) &&
-        expr.operands.len()==1 && expr.data.constant_kind.is_none() {
+        expr.operands.len()==1 {
         if ctx.metadata.data_pointer(expr.data.type_id.ok_or_else(||
             reject("address-of FP local lacks native pointer type"))?)?!=ty {
             return Err(reject("address-of FP local pointee type mismatch"));
@@ -2195,12 +2534,7 @@ fn source_fp_data_pointer_value(
         }
         let symbol=operand.data.symbol_id.ok_or_else(||
             reject("address-of FP local has no native symbol"))?;
-        let index=ctx.locals.get(&symbol).copied()
-            .ok_or_else(||reject("address-of FP requires an automatic local"))?;
-        if ctx.local_types[index]!=ScalarType::StackFloat(ty) {
-            return Err(reject("address-of FP local is not memory-backed"));
-        }
-        return Ok(PointerSource::AddressedLocal(index));
+        return pointer_source_from_addressed_object(ctx,symbol,0,ty);
     }
     if super::semantic(2,expr.data.kind)!=2 ||
         expr.data.constant_kind.is_some() || !expr.operands.is_empty() {
@@ -2240,6 +2574,63 @@ fn source_fp_subscript_index(
         FpIntegerSource::Local(local)=>Ok(FpIndex::Local {local,ty}),
         FpIntegerSource::Constant {bits,ty}=>Ok(FpIndex::Constant {bits,ty}),
     }
+}
+fn source_fp_place(
+    ctx:&FpSourceCtx<'_>,id:crate::graph::ExpressionId,ty:FloatType,
+)->Result<FloatPlace,CodegenError> {
+    let node=ctx.graph.expression(id).ok_or_else(||
+        reject("FP compound/update lvalue has no source identity"))?;
+    if ctx.metadata.float(node.data.type_id.ok_or_else(||
+        reject("FP compound/update lvalue lacks native type"))?)?!=ty {
+        return Err(reject("FP compound/update lvalue native type mismatch"));
+    }
+    if super::semantic(2,node.data.kind)==3 {
+        let op=node.data.operator.map(|v|super::semantic(3,v)).unwrap_or(0);
+        if op==11 && node.operands.len()==1 {
+            return source_fp_place(ctx,node.operands[0],ty);
+        }
+        if op==44 && node.operands.len()==1 {
+            let source=source_fp_data_pointer_value(ctx,node.operands[0],ty)?;
+            return Ok(match source {
+                PointerSource::AddressedLocal(local)=>FloatPlace::Local(local),
+                PointerSource::AddressedGlobal {symbol,..}=>FloatPlace::Global(symbol),
+                PointerSource::Parameter(_)|PointerSource::Local(_)=>
+                    FloatPlace::Pointer(source),
+            });
+        }
+        if op==45 && node.operands.len()==2 {
+            let (pointer,index)=source_fp_subscript(ctx,id,ty)?;
+            return Ok(FloatPlace::Indexed {pointer,index});
+        }
+        return Err(reject("FP compound/update lvalue is not checked storage"));
+    }
+    if super::semantic(2,node.data.kind)!=2 ||
+        !node.operands.is_empty() || node.data.constant_kind.is_some() {
+        return Err(reject("FP compound/update lvalue is not direct or indirect storage"));
+    }
+    let symbol=node.data.symbol_id.ok_or_else(||
+        reject("FP compound/update lvalue lacks native symbol"))?;
+    if ctx.params.contains_key(&symbol) {
+        return Err(reject("FP compound/update formal storage is unsupported"));
+    }
+    if let Some(local)=ctx.locals.get(&symbol).copied() {
+        if ctx.metadata.global_variables.contains_key(&symbol) {
+            return Err(reject("ambiguous FP compound/update storage identity"));
+        }
+        let checked=match ctx.local_types[local] {
+            ScalarType::StackFloat(t)|ScalarType::Float(t)=>t,
+            _=>return Err(reject("FP compound/update local is not a typed FP value")),
+        };
+        if checked!=ty {
+            return Err(reject("FP compound/update local storage type mismatch"));
+        }
+        return Ok(FloatPlace::Local(local));
+    }
+    if ctx.metadata.global_variables.contains_key(&symbol) {
+        checked_fp_global_in_routine(ctx,symbol,ty)?;
+        return Ok(FloatPlace::Global(symbol));
+    }
+    Err(reject("FP compound/update lvalue is not checked storage"))
 }
 fn source_fp_subscript(
     ctx:&FpSourceCtx<'_>,id:crate::graph::ExpressionId,ty:FloatType,
@@ -2755,6 +3146,8 @@ enum NativeFpPlan {
     Binary(u32,NativeExprId,NativeExprId),
     Conditional(NativeExprId,NativeExprId,NativeExprId),
     Call(NativeFpCall,Vec<ScalarType>,Vec<NativeFpArg>),
+    Compound {place:FloatPlace,ty:FloatType,op:super::CCompoundOp,rhs:NativeExprId},
+    Update {place:FloatPlace,ty:FloatType,delta:i8,postfix:bool},
 }
 enum NativeFpCondition {
     Truth(NativeExprId,bool),
@@ -2768,6 +3161,36 @@ fn native_fp_plan(
     let ty=ctx.metadata.float(node.data.type_id.ok_or_else(||
         reject("EDG FP expression has no type"))?)?;
     let kind=super::semantic(2,node.data.kind);
+    if kind==3 {
+        let op=node.data.operator.map(|v|super::semantic(3,v)).unwrap_or(0);
+        if (31..=40).contains(&op) {
+            if node.operands.len()!=2 {
+                return Err(reject("FP compound assignment requires two operands"));
+            }
+            let place=source_fp_place(ctx,node.operands[0],ty)?;
+            let op=match op {
+                31=>super::CCompoundOp::Add,
+                32=>super::CCompoundOp::Sub,
+                33=>super::CCompoundOp::Mul,
+                34=>super::CCompoundOp::Div,
+                _=>return Err(reject("unsupported compound operator for FP storage")),
+            };
+            return Ok((ty,NativeFpPlan::Compound {
+                place,ty,op,rhs:node.operands[1],
+            }));
+        }
+        if matches!(op,29|30|41|42) {
+            if node.operands.len()!=1 {
+                return Err(reject("FP increment/decrement requires one operand"));
+            }
+            let place=source_fp_place(ctx,node.operands[0],ty)?;
+            return Ok((ty,NativeFpPlan::Update {
+                place,ty,
+                delta:if matches!(op,29|41){1}else{-1},
+                postfix:matches!(op,29|30),
+            }));
+        }
+    }
     if let Some(site)=ctx.graph.call_at(id) {
         if site.first_argument!=1 || node.operands.is_empty() {
             return Err(reject("FP direct call has unsupported implicit/member arguments"));
@@ -2921,9 +3344,10 @@ fn native_fp_plan(
                         ScalarType::Float(actual) {
                     return Err(reject("FP external global source expression type mismatch"));
                 }
+                checked_fp_global_in_routine(ctx,symbol,ty)?;
                 return Ok(Some(FloatExpr::ExternalGlobal {symbol,ty}));
             }
-            return Err(reject("FP global/address-taken rvalue requires memory lowering"));
+            return Err(reject("FP rvalue is not a checked local, formal or global"));
         }
         if kind!=3 {return Err(reject("unsupported FP source expression form"));}
         let op=node.data.operator.map(|v|super::semantic(3,v))
@@ -2949,6 +3373,8 @@ fn native_fp_plan(
                     Ok(FloatExpr::LoadPointerLocal {local,ty}),
                 PointerSource::AddressedLocal(local)=>
                     Ok(FloatExpr::Local(local)),
+                PointerSource::AddressedGlobal {symbol,ty}=>
+                    Ok(FloatExpr::ExternalGlobal {symbol,ty}),
             }).map(Some);
         }
         if node.operands.len()==1 && matches!(op,11|12|16) {
@@ -3070,6 +3496,7 @@ fn decode_native_fp(
         Truth(bool),
         Compare(FloatPredicate),
         Call(NativeFpCall,Vec<ScalarType>,Vec<NativeFpArg>,FloatType),
+        Compound(FloatPlace,FloatType,super::CCompoundOp),
     }
     let mut pending=vec![if condition {Task::Cond(id)} else {Task::Expr(id)}];
     let mut values=Vec::<NativeFpValue>::new();
@@ -3118,6 +3545,15 @@ fn decode_native_fp(
                         pending.extend(operands.into_iter().map(Task::Expr));
                         continue;
                     }
+                    NativeFpPlan::Compound {place,ty,op,rhs}=>{
+                        pending.push(Task::Compound(place,ty,op));
+                        pending.push(Task::Expr(rhs));
+                        continue;
+                    }
+                    NativeFpPlan::Update {place,ty,delta,postfix}=>
+                        NativeFpValue::Expr(FloatExpr::UpdateStore {
+                            place,ty,delta,postfix,
+                        },ty),
                 }
             }
             Task::Cond(id)=>{
@@ -3163,6 +3599,12 @@ fn decode_native_fp(
                 };
                 NativeFpValue::Expr(FloatExpr::Conditional {
                     condition:Box::new(condition),yes:Box::new(yes),no:Box::new(no),
+                },ty)
+            }
+            Task::Compound(place,ty,op)=>{
+                let (value,_)=pop_expr(&mut values);
+                NativeFpValue::Expr(FloatExpr::CompoundStore {
+                    place,ty,op,value:Box::new(value),
                 },ty)
             }
             Task::Truth(negated)=>{
@@ -3326,6 +3768,10 @@ fn lower_fp_body(
                 }
                 let node=ctx.graph.statement(id).ok_or_else(||reject("missing FP statement"))?;
                 let path=&node.data.path;
+                if ctx.graph.statement_attributes(&node.data.function,path)
+                    .is_some_and(|attributes|attributes.initialization_guard) {
+                    return Err(reject("FP guarded dynamic static-local initialization is unsupported"));
+                }
                 match super::semantic(1,node.data.kind) {
                     3 if node.expression.is_some() && (1..=2).contains(&node.children.len())=>{
                         let cond=comparison_from_edg(ctx,node.expression.unwrap())?;
@@ -3472,6 +3918,9 @@ fn lower_fp_leaf(
                     if native!=ScalarType::Float(ty) {
                         return Err(reject("FP static declaration source ABI type mismatch"));
                     }
+                    if ctx.graph.static_local_owner(decl.symbol)!=Some(ctx.routine) {
+                        return Err(reject("FP static declaration owner routine mismatch"));
+                    }
                 }
             }
             if !found {return Err(reject("FP declaration missing native symbol"));}
@@ -3498,11 +3947,26 @@ fn lower_fp_leaf(
                 return Ok(());
             }
             if let ScalarType::DataPointer(ty)=ctx.local_types[local] {
-                if init.kind!=3 || init.braced {
+                let source=if init.kind==3 {
+                    if init.braced {
+                        return Err(reject("FP pointer initializer cannot be braced"));
+                    }
+                    source_fp_data_pointer_value(ctx,node.expression
+                        .ok_or_else(||reject("FP pointer initializer has no expression"))?,ty)?
+                } else if init.kind==2 {
+                    if init.braced || node.expression.is_some() {
+                        return Err(reject("FP pointer constant initializer has unexpected expression"));
+                    }
+                    // EDG folds `double *p = &global` into a ck_address
+                    // constant and exports its proof at the reserved
+                    // initializer expression path "0".
+                    let proof=constant_address_proof(ctx.metadata.il,
+                        function,path,"0")?;
+                    pointer_source_from_addressed_object(
+                        ctx,proof.symbol,proof.byte_offset,ty)?
+                } else {
                     return Err(reject("FP data pointer initializer requires source expression"));
-                }
-                let source=source_fp_data_pointer_value(ctx,node.expression
-                    .ok_or_else(||reject("FP pointer initializer has no expression"))?,ty)?;
+                };
                 output.push(FloatStmt::AssignDataPointer {local,ty,source});
                 return Ok(());
             }
@@ -3573,6 +4037,15 @@ fn lower_fp_leaf(
                 .ok_or_else(||reject("FP expression statement has no expression"))?;
             let operation=ctx.graph.expression(expr)
                 .ok_or_else(||reject("missing FP assignment expression"))?;
+            if super::semantic(2,operation.data.kind)==3 {
+                let op=operation.data.operator.map(|v|super::semantic(3,v))
+                    .unwrap_or(0);
+                if matches!(op,29|30|41|42) || (31..=40).contains(&op) {
+                    let value=expression_from_edg(ctx,expr)?;
+                    output.push(FloatStmt::Eval(value));
+                    return Ok(());
+                }
+            }
             if super::semantic(2,operation.data.kind)!=3 ||
                 operation.data.operator.map(|v|super::semantic(3,v))!=Some(18) ||
                 operation.operands.len()!=2 {
@@ -3618,6 +4091,8 @@ fn lower_fp_leaf(
                         output.push(FloatStmt::StorePointerLocal {local,ty,value}),
                     PointerSource::AddressedLocal(local)=>
                         output.push(FloatStmt::Assign(local,value)),
+                    PointerSource::AddressedGlobal {symbol,..}=>
+                        output.push(FloatStmt::StoreGlobal {symbol,ty,value}),
                 }
                 return Ok(());
             }
@@ -3632,6 +4107,7 @@ fn lower_fp_leaf(
                         ScalarType::Float(ty) {
                         return Err(reject("FP global store ABI type mismatch"));
                     }
+                    checked_fp_global_in_routine(ctx,symbol,ty)?;
                     let value=expression_from_edg(ctx,operation.operands[1])?;
                     if expression_type(&value,ctx.param_types,ctx.local_types)?!=ty {
                         return Err(reject("FP global store RHS needs conversion"));

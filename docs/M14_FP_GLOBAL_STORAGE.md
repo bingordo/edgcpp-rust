@@ -37,6 +37,18 @@ Only native EDG file-scope variables of exact standard C `float` or
   existing path-sensitive CFG and emits a real ordinary typed memory
   store, including after branches and loop edges. The RHS is evaluated
   once at the source statement position.
+- Checked source-owned address formation for ordinary, TLS and
+  function-local static F32/F64 objects uses the native `ck_address`
+  record 48 proof or explicit `eok_address_of` identity. Pointer locals,
+  pointer formals and `p[i]`/`*p` accesses then address the exact ELF
+  symbol; no computed address or guessed name is accepted.
+- Source-checked compound assignments (`+=`, `-=`, `*=`, `/=`) and
+  prefix/postfix `++`/`--` on FP locals, globals, TLS and function-local
+  static objects (including through checked pointers and subscripts)
+  load, convert and store once through the checked storage place. Mixed
+  F32/F64 operations use usual arithmetic conversion to the wider
+  type before the conversion back to the lvalue type. Result values
+  follow C prefix/postfix and assignment-result semantics.
 - The native symbol, storage class, nonvolatile qualifiers and
   source type must all match. There is no fabricated data import from
   the public FP-only reference entry point.
@@ -57,18 +69,21 @@ Only native EDG file-scope variables of exact standard C `float` or
   compile and link separate GCC/EDG objects, execute both versions,
   and require no partially emitted ELF on negative cases.
  - Negative fixtures reject explicit floating-point initializers,
-  volatile/global qualified effects, integer data interpreted as FP,
-  and address-taken pointer aliases. Source-owned TLS and function-local
-  static FP objects are now supported as described below.
+  volatile/global qualified effects, integer-pointer aliases, nonzero
+  address offsets, uninitialized compound updates and function-local
+  static storage without checked native ownership. Source-owned TLS,
+  function-local static and address-taken FP objects are now supported
+  as described below.
 
 ## Remaining memory functionality
 
 - Byte-exact source-owned **explicitly initialized** FP global data
   (`double x=1.5;`) requires a separate EDG-native constant image
   bridge, checked initializers and `.data` emission.
-- Address-taken and aliased **FP automatic locals**, FP pointer
-  indirections and array/field lvalues, general pointer provenance
-  and memory SSA.
+ - Address-taking and compound updates are supported for checked scalar
+  globals, TLS and function-local statics. Automatic locals, pointer
+  arithmetic expressions, field/aggregate lvalues, escaping pointer
+  values and general memory SSA remain separate boundaries.
  - Volatile/atomic FP memory effects and C fenv interaction with
   storage and native rounding modes.
 - Broader C FP conditions/side effects, INTEGER/FP casts,
@@ -90,9 +105,11 @@ declared TLS symbols become `.tdata`/`.tbss` definitions or TLS imports and
 accesses call `__tls_get_addr`. Function-local statics become internal
 `.data`/`.bss` objects with program lifetime. GCC-linked runtime fixtures with
 `pthread` cover per-thread TLS isolation, cross-object TLS definitions and
-imports, initialized storage, persistent static locals, and address/lvalue
-access on the integer path. Unsupported static aggregate initializers and
-malformed static-local ownership reject before an object is emitted.
+ imports, initialized storage, persistent static locals, and address/lvalue
+ access on the integer and FP paths, including source-owned address formation
+ and compound updates. Unsupported static aggregate initializers, dynamic or
+ guard-based initializers, and malformed/missing static-local ownership or
+ address proofs reject before an object is emitted.
 
 This is part of the still-open [M14 issue #60](https://github.com/bingordo/edgcpp-rust/issues/60).
 C11 atomic expansion is separately deferred in

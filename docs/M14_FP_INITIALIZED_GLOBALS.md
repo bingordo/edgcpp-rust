@@ -46,12 +46,13 @@ supported example by design, rather than a false failure gate.
 
 ## Limitations
 
-Only explicit standard IEEE scalar constant initializers are accepted.
-Dynamic initializers, aggregates, relocations, volatile/atomic qualified
-memory, pointer and address-taken local memory, and the full source
-storage/lifetime model still fail closed; source-owned TLS and persistent
-function-local scalar definitions are supported through their checked ELF
-storage path. This does not
+Only explicit standard IEEE scalar constant initializers are accepted
+for file-scope global data images. Dynamic or guard-based initializers,
+aggregates, relocations, volatile/atomic qualified memory, pointer
+arithmetic and the full source storage/lifetime model still fail closed;
+source-owned TLS, persistent function-local scalar definitions and
+checked scalar address/compound access are supported through their
+checked ELF storage paths. This does not
 introduce a backend-neutral semantic projection or support arbitrary
 C expressions and the floating environment; these remain on
 [M14 issue #60](https://github.com/bingordo/edgcpp-rust/issues/60).
