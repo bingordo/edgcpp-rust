@@ -21,7 +21,17 @@ use cranelift_frontend::Variable;
 
 mod atomic_builtin;
 
-#[derive(Debug, Clone)]
+/// Source-owned statement-expression body. Evaluating it runs the complete
+/// structured CFG and then evaluates the final scalar value in the resulting
+/// block. The inner type stays private to the CFG lowering module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BlockBody {
+    statements: Vec<Stmt>,
+    result: Expr,
+    locals: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Stmt {
     Store(usize, Expr),
     /// EDG-confirmed complete zero initialization of a fixed-size aggregate.
@@ -128,15 +138,39 @@ struct LoweringCatalog<'a> {
     global_types:std::cell::RefCell<HashMap<crate::SymbolId,Option<CAbiInt>>>,
     global_scalars:std::cell::RefCell<HashMap<crate::SymbolId,CAbiInt>>,
     record_sizes:std::cell::RefCell<HashMap<crate::TypeId,Option<u32>>>,
+    /// Owner + path + native kind -> unique statement-owned variant. A
+    /// duplicate metadata record maps to None and is rejected on use.
+    statement_variants:HashMap<(&'a str,&'a str,&'a str,u32),Option<&'a crate::NativeExpressionVariant>>,
     parameter_symbols:HashSet<crate::SymbolId>,
 }
 impl<'a> LoweringCatalog<'a> {
-    fn new(il:&Il,calls:&'a HashMap<crate::SymbolId,CallDeclaration>)->Self {
+    fn new(il:&'a Il,calls:&'a HashMap<crate::SymbolId,CallDeclaration>)->Self {
+        let mut statement_variants=HashMap::with_capacity(il.native_expression_variants.len());
+        for variant in &il.native_expression_variants {
+            if let crate::NativeExpressionOwner::Statement{function,statement_path}=&variant.owner {
+                let key=(function.as_str(),statement_path.as_str(),variant.path.as_str(),
+                         variant.expression_kind);
+                statement_variants.entry(key)
+                    .and_modify(|slot| *slot=None)
+                    .or_insert(Some(variant));
+            }
+        }
         Self {calls,integer_types:Default::default(),canonical_types:Default::default(),
             accesses:Default::default(),parameter_accesses:Default::default(),
             global_types:Default::default(),global_scalars:Default::default(),
             record_sizes:Default::default(),
+            statement_variants,
             parameter_symbols:il.function_parameters.iter().map(|p|p.symbol).collect()}
+    }
+    fn statement_variant(&self,node:&crate::graph::ExpressionNode)
+        ->Result<Option<&'a crate::NativeExpressionVariant>,CodegenError> {
+        let key=(node.data.function.as_str(),node.data.statement_path.as_str(),
+                 node.data.path.as_str(),node.data.kind);
+        match self.statement_variants.get(&key) {
+            Some(Some(variant))=>Ok(Some(*variant)),
+            Some(None)=>Err(invalid("duplicate native expression variant metadata")),
+            None=>Ok(None),
+        }
     }
     fn integer_expression(&self,il:&Il,graph:&Graph,id:ExpressionId)->Result<CAbiInt,CodegenError> {
         let Some(ty)=graph.expression(id).and_then(|n|n.data.type_id) else {
@@ -197,6 +231,9 @@ fn cfg_local_type(il: &Il, local: &crate::LocalVariable) -> Result<CAbiInt, Code
     // Only generated locals need the VLA runtime witness. Ordinary source
     // locals must not scan the complete module expression table.
     let lowered_vla=local.compiler_generated && has_lowered_vla_runtime(il,local.routine);
+    if local.cleanup.is_some() {
+        return Err(invalid("GNU cleanup attribute on automatic local unsupported"));
+    }
     if local.static_storage || local.structured_binding || local.handler_parameter ||
         (local.compiler_generated && !lowered_vla) {
         return Err(invalid(format!(
@@ -286,77 +323,260 @@ fn is_gnu_child(graph:&Graph,id:crate::graph::StatementId,parent:&str) -> bool {
     graph.statement(id).is_some_and(|n|n.data.path.starts_with(
         &format!("{parent}.gnu")))
 }
-/// Validate the EDG statement tree belonging to one GNU ({...}) expression.
-/// Only straight-line, scoped scalar statements are accepted here. Branches,
-/// jumps, nontrivial lifetimes and nested control flow are intentionally
-/// rejected, rather than assuming a source macro has no side effects.
+
+fn required_expression_variant<'a>(
+    catalog:&LoweringCatalog<'a>, node:&crate::graph::ExpressionNode,
+) -> Result<&'a crate::NativeExpressionVariant,CodegenError> {
+    catalog.statement_variant(node)?.ok_or_else(||invalid(format!(
+        "missing native expression variant metadata at {}:{}:{}",
+        node.data.function,node.data.statement_path,node.data.path)))
+}
+
+/// Select an authoritative generic/choose operand. Unselected operands are
+/// never lowered or evaluated; only their declared scalar types are checked
+/// for completeness.
+fn selected_choice_operand(
+    graph:&Graph, id:ExpressionId, il:&Il, catalog:&LoweringCatalog<'_>,
+) -> Result<ExpressionId,CodegenError> {
+    let node=graph.expression(id).ok_or_else(||invalid("missing choice expression"))?;
+    let kind=semantic(2,node.data.kind);
+    if !matches!(kind,12|13) {
+        return Err(invalid("expression is not a selected generic/choose"));
+    }
+    let variant=required_expression_variant(catalog,node)?;
+    let index=match (kind,&variant.payload) {
+        (13,crate::NativeExpressionPayload::BuiltinChooseFirst(first))=>{
+            if node.operands.len()!=3 {
+                return Err(invalid("builtin choose requires exactly three operands"));
+            }
+            if *first {1} else {2}
+        }
+        (12,crate::NativeExpressionPayload::GenericSelectedOperand(ordinal))=>{
+            let index=usize::try_from(*ordinal)
+                .map_err(|_|invalid("generic selected operand ordinal overflow"))?;
+            if index==0 || index>=node.operands.len() {
+                return Err(invalid("generic selected operand index out of range"));
+            }
+            index
+        }
+        _=>return Err(invalid("choice expression has wrong native variant payload")),
+    };
+    let selected=node.operands[index];
+    for &child in &node.operands {
+        let child_node=graph.expression(child)
+            .ok_or_else(||invalid("choice expression operand missing"))?;
+        if semantic(2,child_node.data.kind)==10 {continue;} // typed operand metadata
+        let ty=expression_type_id(graph,child)?;
+        catalog.canonical(il,ty)?;
+    }
+    let selected_node=graph.expression(selected)
+        .ok_or_else(||invalid("selected choice operand missing"))?;
+    if semantic(2,selected_node.data.kind)==10 {
+        return Err(invalid("selected choice operand cannot be a type operand"));
+    }
+    let selected_ty=catalog.canonical(il,expression_type_id(graph,selected)?)?;
+    let expected_ty=catalog.canonical(il,expression_type_id(graph,id)?)?;
+    if selected_ty!=expected_ty {
+        return Err(invalid("selected choice operand type disagrees with expression type"));
+    }
+    Ok(selected)
+}
+
+/// Exact Clang `__datasizeof`-style data extent for a complete native C type.
+/// Only top-level records have tail padding to remove; nested field extents
+/// retain the field type's complete size, as required by the object model.
+fn data_size(il:&Il,ty:crate::TypeId)->Result<u64,CodegenError> {
+    let root=canonical_abi_type(il,ty)?;
+    let def=il.types.iter().find(|t|t.id==root)
+        .ok_or_else(||invalid("missing data-size type"))?;
+    if !matches!(semantic(4,def.kind),7|9) {
+        return byte_size(il,root);
+    }
+    validated_layout_sizes(il,root)?;
+    let mut fields:Vec<_>=il.record_fields.iter().filter(|f|f.owner==root).collect();
+    fields.sort_by_key(|f|f.position);
+    if fields.is_empty() {
+        return Err(invalid("record data size has no native fields"));
+    }
+    let mut max_bits:u128=0;
+    for field in fields {
+        let end=match field.bit_width {
+            0=>{
+                let width=byte_size(il,field.ty)?;
+                u128::from(field.byte_offset).checked_mul(8)
+                    .and_then(|base|u128::from(width).checked_mul(8)
+                        .and_then(|bits|base.checked_add(bits)))
+                    .ok_or_else(||invalid("record field data end overflows"))?
+            }
+            width=>{
+                let base=u128::from(field.byte_offset).checked_mul(8)
+                    .and_then(|base|base.checked_add(u128::from(field.bit_offset)))
+                    .ok_or_else(||invalid("bitfield data start overflows"))?;
+                base.checked_add(u128::from(width))
+                    .ok_or_else(||invalid("bitfield data end overflows"))?
+            }
+        };
+        max_bits=max_bits.max(end);
+    }
+    let bytes=max_bits.div_ceil(8);
+    u64::try_from(bytes).map_err(|_|invalid("record data size exceeds u64"))
+}
+
+fn lower_size_like_expression(
+    graph:&Graph,id:ExpressionId,il:&Il,catalog:&LoweringCatalog<'_>,
+)->Result<Expr,CodegenError> {
+    let node=graph.expression(id).ok_or_else(||invalid("missing size expression"))?;
+    let kind=semantic(2,node.data.kind);
+    let variant=required_expression_variant(catalog,node)?;
+    let crate::NativeExpressionPayload::SizeOrAlignmentType(type_operand)=&variant.payload else {
+        return Err(invalid("size/alignment expression has wrong native variant payload"));
+    };
+    let ty=match *type_operand {
+        Some(ty)=>{
+            if !node.operands.is_empty() {
+                return Err(invalid("type-operand size/alignment cannot have expression operands"));
+            }
+            ty
+        }
+        None=>{
+            if node.operands.len()!=1 {
+                return Err(invalid("expression size/alignment requires exactly one operand"));
+            }
+            let operand=node.operands[0];
+            let operand_node=graph.expression(operand)
+                .ok_or_else(||invalid("size/alignment operand missing"))?;
+            if semantic(2,operand_node.data.kind)==10 {
+                return Err(invalid("type operand must be encoded in sizeof metadata"));
+            }
+            expression_type_id(graph,operand)?
+        }
+    };
+    let result=catalog.integer_expression(il,graph,id)?;
+    if result.bits!=64 || result.is_bool {
+        return Err(invalid("size/alignment result must be a 64-bit size_t scalar"));
+    }
+    let value=match kind {
+        7=>byte_size(il,ty)?,
+        8=>data_size(il,ty)?,
+        9=>storage_alignment(il,ty)?,
+        _=>return Err(invalid("not a size/alignment expression")),
+    };
+    let value=i64::try_from(value)
+        .map_err(|_|invalid("size/alignment value exceeds signed 64-bit carrier"))?;
+    Ok(Expr::Constant(value))
+}
+
+fn lower_temp_init_expression(
+    graph:&Graph,id:ExpressionId,params:&SymbolSlots<crate::SymbolId>,
+    locals:&SymbolSlots<&crate::LocalVariable>,il:&Il,catalog:&LoweringCatalog<'_>,
+)->Result<Expr,CodegenError> {
+    let node=graph.expression(id).ok_or_else(||invalid("missing temp_init expression"))?;
+    let variant=required_expression_variant(catalog,node)?;
+    let crate::NativeExpressionPayload::DynamicInitializer{kind,flags}=&variant.payload else {
+        return Err(invalid("temporary/initializer has wrong native variant payload"));
+    };
+    if semantic(5,*kind)!=3 {
+        return Err(invalid("native temporary initializer kind is not a scalar expression"));
+    }
+    // Accept an ordinary expression-initialized temporary/compound literal.
+    // Static storage, partial initialization, destructors and lifetime-bearing
+    // entries require executable lifetime lowering and must fail closed.
+    if *flags & !2 !=0 {
+        return Err(invalid("native temporary has unsupported storage/lifetime flags"));
+    }
+    if node.operands.len()!=1 {
+        return Err(invalid("native temporary requires exactly one initializer expression"));
+    }
+    let child=node.operands[0];
+    let child_node=graph.expression(child)
+        .ok_or_else(||invalid("native temporary initializer expression missing"))?;
+    if semantic(2,child_node.data.kind)==10 {
+        return Err(invalid("native temporary initializer cannot be a type operand"));
+    }
+    let expected=catalog.canonical(il,expression_type_id(graph,id)?)?;
+    let actual=catalog.canonical(il,expression_type_id(graph,child)?)?;
+    if expected!=actual {
+        return Err(invalid("native temporary initializer type disagrees with temporary type"));
+    }
+    lower_c_expression(graph,child,params,locals,il,catalog)
+}
+
+/// Validate one GNU statement-expression block and lower its complete source
+/// CFG. The final result statement must be unique, last and scalar.
 fn lower_gnu_block(
-    graph:&Graph, id:crate::graph::StatementId,
-    params:&SymbolSlots<crate::SymbolId>, locals:&SymbolSlots<&crate::LocalVariable>, il:&Il, catalog: &LoweringCatalog<'_>
+    graph:&Graph, id:crate::graph::StatementId, expected_type:crate::TypeId,
+    params:&SymbolSlots<crate::SymbolId>, locals:&SymbolSlots<&crate::LocalVariable>,
+    il:&Il, catalog:&LoweringCatalog<'_>,
 ) -> Result<Expr,CodegenError> {
     let root=graph.statement(id).ok_or_else(||invalid("missing GNU block"))?;
     if semantic(1,root.data.kind)!=2 {
         return Err(invalid("GNU expression does not own a statement block"));
     }
-    let mut effects:Vec<Expr>=Vec::new();
+    let prefix=format!("{}.",root.data.path);
+    for identity in &il.native_dynamic_init_identities {
+        if identity.context!=1 ||
+           !identity.path.as_deref().is_some_and(|p|p==root.data.path ||
+               p.starts_with(&prefix)) {
+            continue;
+        }
+        if identity.flags & (8 | 16 | 32)!=0 {
+            return Err(invalid("GNU block contains nontrivial object lifetime/destructor"));
+        }
+    }
+    for lifetime in &il.initialization_lifetimes {
+        if lifetime.function==root.data.function &&
+           (lifetime.statement_path==root.data.path ||
+            lifetime.statement_path.starts_with(&prefix)) &&
+           (lifetime.lifetime.is_some() || lifetime.destructor.is_some()) {
+            return Err(invalid("GNU block contains nontrivial initialization lifetime"));
+        }
+    }
+    if let Some(routine)=graph.routine_for_function(&root.data.function) {
+        if il.lifetime_destructions.iter().any(|d|d.routine==routine) {
+            return Err(invalid("GNU block routine has nontrivial destruction lifetime"));
+        }
+    }
+    let mut body=Vec::new();
     let mut result:Option<Expr>=None;
     // EDG may append synthetic .gnu descendants after the result statement.
     // Only semantic children count when enforcing the final-value position.
     let semantic_children:Vec<_>=root.children.iter().copied()
         .filter(|&child|!is_gnu_child(graph,child,&root.data.path)).collect();
+    if semantic_children.is_empty() {
+        return Err(invalid("GNU statement-expression has no result statement"));
+    }
     for (position,&child) in semantic_children.iter().enumerate() {
         let node=graph.statement(child).ok_or_else(||invalid("missing GNU statement"))?;
-        if result.is_some() {return Err(invalid("GNU block statements after result"));}
-        match semantic(1,node.data.kind) {
-            4 => {let body=lower(graph,child,params,locals,il, catalog)?;
-                if !body.is_empty() {return Err(invalid("executable GNU declaration"));}}
-            5 => {
-                for action in lower(graph,child,params,locals,il, catalog)? {
-                    match action {
-                        Stmt::Store(i,e) => {
-                            let ty=if i<locals.len() {cfg_local_type(il,locals[i])?}
-                                else {
-                                    let index=i-locals.len();
-                                    let sym=*params.get(index).ok_or_else(||invalid("GNU param index"))?;
-                                    let declared=il.symbol_types.iter().find(|s|s.symbol==sym)
-                                        .ok_or_else(||invalid("GNU param has no type"))?.ty;
-                                    call_type_abi(il,declared)?
-                                };
-                            if i<locals.len() {
-                                let access=catalog.access(il,locals[i].ty)?;
-                                if access!=MemoryAccess::Ordinary {
-                                    effects.push(Expr::StoreQualified(ty,access,
-                                        Box::new(Expr::AddressLocal(i)),Box::new(e)));
-                                    continue;
-                                }
-                            }
-                            effects.push(Expr::AssignLocal(i,ty,Box::new(e)));
-                        }
-                        _ => return Err(invalid("non-scalar GNU initializer")),
-                    }
-                }
+        if semantic(1,node.data.kind)==12 {
+            if result.is_some() {
+                return Err(invalid("multiple GNU statement-expression result statements"));
             }
-            6 => {
-                if node.children.iter().any(|&c|!is_gnu_child(graph,c,&node.data.path)) {
-                    return Err(invalid("GNU expression has unexpected children"));
-                }
-                let expr=node.expression.ok_or_else(||invalid("GNU evaluation is missing"))?;
-                effects.push(lower_c_expression(graph,expr,params,locals,il, catalog)?);
+            if position+1!=semantic_children.len() {
+                return Err(invalid("GNU result is not last statement"));
             }
-            12 => {
-                let expr=node.expression.ok_or_else(||invalid(
-                    "GNU statement-expression result is not scalar"))?;
-                result=Some(lower_c_expression(graph,expr,params,locals,il, catalog)?);
-                if position+1!=semantic_children.len() {
-                    return Err(invalid("GNU result is not last statement"));
-                }
+            if node.children.iter().any(|&c|!is_gnu_child(graph,c,&node.data.path)) {
+                return Err(invalid("GNU statement-expression result has nested statements"));
             }
-            _ => return Err(invalid(format!(
-                "GNU block has unsupported statement kind {}",node.data.kind))),
+            let expr=node.expression.ok_or_else(||invalid(
+                "GNU statement-expression result is not scalar"))?;
+            let actual=catalog.canonical(il,expression_type_id(graph,expr)?)?;
+            let expected=catalog.canonical(il,expected_type)?;
+            if actual!=expected {
+                return Err(invalid("GNU result type disagrees with statement-expression type"));
+            }
+            result=Some(lower_c_expression(graph,expr,params,locals,il,catalog)?);
+        } else {
+            if result.is_some() {
+                return Err(invalid("GNU block statements after result"));
+            }
+            body.extend(lower(graph,child,params,locals,il,catalog)?);
         }
     }
-    Ok(Expr::BlockValue(effects,Box::new(result.ok_or_else(||
-        invalid("GNU statement-expression missing final value"))?)))
+    let result=result.ok_or_else(||invalid(
+        "GNU statement-expression missing final value"))?;
+    Ok(Expr::CfgBlock(Box::new(BlockValue::new(BlockBody{
+        statements:body,result,locals:locals.len()+params.len(),
+    }))))
 }
 fn lower(
     graph: &Graph, id: crate::graph::StatementId,
@@ -458,6 +678,13 @@ fn lower(
             if init.role != 0 ||
                node.children.iter().any(|&c|!is_gnu_child(graph,c,path)) {
                 return Err(invalid("unsupported initializer"));
+            }
+            let init_kind=semantic(5,init.kind);
+            if init_kind==0 || matches!(init_kind,5|6|7|8) {
+                return Err(invalid("initializer requires unsupported constructor/lifetime lowering"));
+            }
+            if matches!(init_kind,3|4)!=node.expression.is_some() {
+                return Err(invalid("initializer native kind disagrees with expression ownership"));
             }
             let symbol = init.symbol.ok_or_else(|| invalid("initializer has no target"))?;
             let index=cfg_checked_local(il,locals,symbol)?;
@@ -629,6 +856,9 @@ fn lower(
             check_switch_segments(&body,selector_ty)?;
             Ok(vec![Stmt::Switch(selector,body,selector_ty)])
         }
+        12 => {
+            return Err(invalid("GNU statement-expression result outside block"));
+        }
         14 => {
             let cases:Vec<_>=il.statement_switch_cases.iter()
                 .filter(|c|c.function==*function && c.statement_path==*path)
@@ -684,6 +914,10 @@ fn check_expr(e: &Expr, vars: &mut HashSet<usize>, params: usize) -> Result<(), 
         Expr::BlockValue(effects,result) => {
             for effect in effects {check_expr(effect,vars,params)?;}
             check_expr(result,vars,params)
+        }
+        Expr::CfgBlock(block) => {
+            let _=check(&block.inner.statements,vars,params,block.inner.locals,0)?;
+            check_expr(&block.inner.result,vars,params)
         }
         Expr::Call(_,abi,args) => {
             if abi.parameters.len()!=args.len() {return Err(invalid("invalid call arity"));}
@@ -885,6 +1119,65 @@ fn may_break_current_loop(body: &[Stmt]) -> bool {
 fn source_labels(body:&[Stmt]) -> Result<Vec<crate::SymbolId>,CodegenError> {
     let mut definitions=HashSet::new();
     let mut references=HashSet::new();
+    fn visit_expr(expr:&Expr,defs:&mut HashSet<crate::SymbolId>,
+                  refs:&mut HashSet<crate::SymbolId>) -> Result<(),CodegenError> {
+        match expr {
+            Expr::CfgBlock(block) => {
+                // GNU statement expressions own their own block scope; labels
+                // inside are still function-scoped for native goto targets.
+                visit(&block.inner.statements,defs,refs,false,false)?;
+                visit_expr(&block.inner.result,defs,refs)?;
+            }
+            Expr::BlockValue(effects,result) => {
+                for effect in effects {visit_expr(effect,defs,refs)?;}
+                visit_expr(result,defs,refs)?;
+            }
+            Expr::Call(_,_,args) => {
+                for arg in args {visit_expr(arg,defs,refs)?;}
+            }
+            Expr::CallIndirect(callee,_,args) => {
+                visit_expr(callee,defs,refs)?;
+                for arg in args {visit_expr(arg,defs,refs)?;}
+            }
+            Expr::VlaAlloc(_,call) => visit_expr(call,defs,refs)?,
+            Expr::StoreAddress(_,a,b) | Expr::StoreQualified(_,_,a,b) |
+            Expr::AtomicStore(_,_,a,b) | Expr::AtomicFetch(_,_,_,a,b) |
+            Expr::StoreBitField(_,a,b) | Expr::CompoundBitField(_,_,_,a,b) |
+            Expr::CopyBytes(_,a,b) | Expr::CompoundAddress(_,_,_,a,b) |
+            Expr::PointerOffset(a,b,_) | Expr::StoreLocal(_,a,b) |
+            Expr::Add(a,b) | Expr::Sub(a,b) | Expr::Mul(a,b) |
+            Expr::IntegerBinary(_,a,b) | Expr::BitAnd(a,b) | Expr::BitOr(a,b) |
+            Expr::BitXor(a,b) | Expr::Compare(_,a,b) | Expr::UnsignedCompare(_,a,b) |
+            Expr::Sequence(a,b) => {
+                visit_expr(a,defs,refs)?;
+                visit_expr(b,defs,refs)?;
+            }
+            Expr::AtomicCompareExchange{object,expected,desired,..} => {
+                visit_expr(object,defs,refs)?;
+                visit_expr(expected,defs,refs)?;
+                visit_expr(desired,defs,refs)?;
+            }
+            Expr::Conditional(a,b,c) | Expr::Select(a,b,c) => {
+                visit_expr(a,defs,refs)?;
+                visit_expr(b,defs,refs)?;
+                visit_expr(c,defs,refs)?;
+            }
+            Expr::LoadAddress(_,a) | Expr::LoadQualified(_,_,a) |
+            Expr::AtomicLoad(_,_,a) | Expr::PostQualified(_,_,_,a) |
+            Expr::CompoundQualified(_,_,_,_,a,_) | Expr::PackAggregate(_,a) |
+            Expr::MaterializeAggregate(_,a) |
+            Expr::LoadBitField(_,a) | Expr::PostBitField(_,_,a) |
+            Expr::PostAddress(_,_,a) | Expr::AssignGlobal(_,_,a) |
+            Expr::CompoundGlobal(_,_,_,_,a) | Expr::Neg(a) |
+            Expr::Normalize(_,a) | Expr::AssignLocal(_,_,a) |
+            Expr::CompoundLocal(_,_,_,_,a) => visit_expr(a,defs,refs)?,
+            Expr::PostGlobal(..) | Expr::Constant(_) | Expr::Parameter(_) |
+            Expr::Local(_) | Expr::Global(_) | Expr::AddressGlobal(_) |
+            Expr::AddressFunction(_) | Expr::AddressLocal(_) | Expr::AtomicFence(_) |
+            Expr::PostLocal(..) => {}
+        }
+        Ok(())
+    }
     fn visit(body:&[Stmt],defs:&mut HashSet<crate::SymbolId>,
              refs:&mut HashSet<crate::SymbolId>, nested:bool,
              in_loop:bool) -> Result<(),CodegenError> {
@@ -904,19 +1197,31 @@ fn source_labels(body:&[Stmt]) -> Result<Vec<crate::SymbolId>,CodegenError> {
                     // Jumping *into* an interior loop label is still rejected.
                     refs.insert(*label);
                 }
-                Stmt::If(_,yes,no) => {
+                Stmt::If(condition,yes,no) => {
+                    visit_expr(condition,defs,refs)?;
                     visit(yes,defs,refs,true,in_loop)?;
                     visit(no,defs,refs,true,in_loop)?;
                 }
-                Stmt::While(_,body) | Stmt::DoWhile(body,_) =>
-                    visit(body,defs,refs,true,true)?,
-                Stmt::Switch(_,body,_) =>
-                    visit(body,defs,refs,true,in_loop)?,
-                Stmt::For{init,increment,body,..} => {
+                Stmt::While(condition,body) => {
+                    visit_expr(condition,defs,refs)?;
+                    visit(body,defs,refs,true,true)?;
+                }
+                Stmt::DoWhile(body,condition) => {
+                    visit(body,defs,refs,true,true)?;
+                    visit_expr(condition,defs,refs)?;
+                }
+                Stmt::Switch(selector,body,_) => {
+                    visit_expr(selector,defs,refs)?;
+                    visit(body,defs,refs,true,in_loop)?;
+                }
+                Stmt::For{init,condition,increment,body} => {
                     visit(init,defs,refs,true,true)?;
+                    if let Some(condition)=condition {visit_expr(condition,defs,refs)?;}
                     visit(increment,defs,refs,true,true)?;
                     visit(body,defs,refs,true,true)?;
                 }
+                Stmt::Store(_,e) | Stmt::Eval(e) | Stmt::Return(e) |
+                Stmt::ReturnAggregate(_,e) => visit_expr(e,defs,refs)?,
                 _ => ()
             }
         }
@@ -1234,6 +1539,10 @@ fn lvalue_memory_access(
     graph:&Graph,id:ExpressionId,locals:&SymbolSlots<&crate::LocalVariable>,il:&Il,catalog:&LoweringCatalog<'_>,
 ) -> Result<MemoryAccess,CodegenError> {
     let node=graph.expression(id).ok_or_else(||invalid("missing lvalue access"))?;
+    if matches!(semantic(2,node.data.kind),12|13) {
+        let selected=selected_choice_operand(graph,id,il,catalog)?;
+        return lvalue_memory_access(graph,selected,locals,il,catalog);
+    }
     if semantic(2,node.data.kind)==2 {
         if let Some(sym)=node.data.symbol_id {
             if let Some(local)=locals.slot(sym).and_then(|index|locals.get(index)) {
@@ -1938,9 +2247,13 @@ fn is_pointer_like(il:&Il,ty:crate::TypeId) -> Result<bool,CodegenError> {
 /// used by the resulting IR is the first occupied byte, not a C address-of
 /// operation (C prohibits taking the address of a bitfield).
 fn selected_bitfield(
-    graph:&Graph,id:ExpressionId,il:&Il,
+    graph:&Graph,id:ExpressionId,il:&Il,catalog:&LoweringCatalog<'_>,
 )->Result<Option<BitFieldLayout>,CodegenError> {
     let node=graph.expression(id).ok_or_else(||invalid("missing bitfield expression"))?;
+    if matches!(semantic(2,node.data.kind),12|13) {
+        let selected=selected_choice_operand(graph,id,il,catalog)?;
+        return selected_bitfield(graph,selected,il,catalog);
+    }
     if semantic(2,node.data.kind)!=3 {return Ok(None);}
     let op=node.data.operator.map(|v|semantic(3,v)).unwrap_or(0);
     if !matches!(op,52|53) || node.operands.len()!=2 {return Ok(None);}
@@ -2629,6 +2942,10 @@ fn lower_address(
 ) -> Result<Expr,CodegenError> {
     let node=graph.expression(id).ok_or_else(||invalid("missing lvalue"))?;
     match semantic(2,node.data.kind) {
+        12 | 13 => {
+            let selected=selected_choice_operand(graph,id,il,catalog)?;
+            lower_address(graph,selected,params,locals,il,catalog)
+        }
         2 => {
             let sym=node.data.symbol_id.ok_or_else(||invalid("lvalue without symbol"))?;
             if let Some(i)=params.slot(sym) {
@@ -3480,7 +3797,7 @@ fn lower_c_expression(
         let compound=(31..=40).contains(&op) && node.operands.len()==2;
         if unary || compound {
             let left=node.operands[0];
-            if let Some(layout)=selected_bitfield(graph,left,il)? {
+            if let Some(layout)=selected_bitfield(graph,left,il,catalog)? {
                 let address=Box::new(lower_address(graph,left,params,locals,il, catalog)?);
                 let ty=catalog.integer_expression(il,graph,left)?;
                 let promotion=bitfield_promoted_type(layout,ty);
@@ -3518,8 +3835,44 @@ fn lower_c_expression(
             let stmt=graph.statements.iter().position(|entry|
                 entry.data.function==node.data.function && entry.data.path==path)
                 .ok_or_else(||invalid("GNU expression missing native statement block"))?;
-            return lower_gnu_block(graph,crate::graph::StatementId(stmt),params,locals,il, catalog);
+            let expected=expression_type_id(graph,id)?;
+            return Ok(wrap(lower_gnu_block(graph,crate::graph::StatementId(stmt),
+                expected,params,locals,il, catalog)?));
         },
+        7 | 8 | 9 => lower_size_like_expression(graph,id,il,catalog)?,
+        10 => return Err(invalid("EDG type operand is not an executable expression")),
+        11 => {
+            let variant=required_expression_variant(catalog,node)?;
+            let crate::NativeExpressionPayload::BuiltinOperation(raw)=&variant.payload else {
+                return Err(invalid("builtin operation has wrong native variant payload"));
+            };
+            match semantic(12,*raw) {
+                1 => {
+                    if node.operands.len()!=1 {
+                        return Err(invalid("builtin addressof requires exactly one operand"));
+                    }
+                    if !is_pointer_like(il,expression_type_id(graph,id)?)? {
+                        return Err(invalid("builtin addressof result is not a pointer"));
+                    }
+                    let operand=node.operands[0];
+                    let operand_node=graph.expression(operand)
+                        .ok_or_else(||invalid("builtin addressof operand missing"))?;
+                    if semantic(2,operand_node.data.kind)==10 {
+                        return Err(invalid("builtin addressof cannot take a type operand"));
+                    }
+                    let _=catalog.canonical(il,expression_type_id(graph,operand)?)?;
+                    lower_address(graph,operand,params,locals,il,catalog)?
+                }
+                2 => return Err(invalid("retained __builtin_offsetof requires general member lowering")),
+                _ => return Err(invalid(format!("unsupported native builtin operation {raw}"))),
+            }
+        }
+        12 | 13 => {
+            let selected=selected_choice_operand(graph,id,il,catalog)?;
+            return lower_c_expression(graph,selected,params,locals,il,catalog);
+        }
+        14 | 15 => return lower_temp_init_expression(graph,id,params,locals,il,catalog),
+        16 => return Err(invalid("C++ lambda expression unsupported in C CFG")),
         1 => {
             if let Some(value)=node.data.constant_integer {
                 Expr::Constant(value)
@@ -3588,7 +3941,7 @@ fn lower_c_expression(
                     52 | 53 if operands.len()==2 => {
                         let address=lower_address(graph,id,params,locals,il, catalog)?;
                         let canonical=catalog.canonical(il,expression_type_id(graph,id)?)?;
-                        if let Some(layout)=selected_bitfield(graph,id,il)? {
+                        if let Some(layout)=selected_bitfield(graph,id,il,catalog)? {
                             Expr::LoadBitField(layout,Box::new(address))
                         } else if il.types.iter().any(|d|d.id==canonical &&
                                 semantic(4,d.kind)==6) {
@@ -3604,7 +3957,7 @@ fn lower_c_expression(
                         }
                     }
                     43 if operands.len()==1 => {
-                        if selected_bitfield(graph,operands[0],il)?.is_some() {
+                        if selected_bitfield(graph,operands[0],il,catalog)?.is_some() {
                             return Err(invalid("C bitfield address-of is forbidden"));
                         }
                         lower_address(graph,operands[0],params,locals,il, catalog)?
@@ -3794,7 +4147,7 @@ fn lower_c_expression(
                         Some(ScalarPlace::Ssa(i)) => Expr::AssignLocal(i,ty,rhs),
                         Some(ScalarPlace::Memory(s)) => Expr::AssignGlobal(s,ty,rhs),
                         None => {
-                            if let Some(layout)=selected_bitfield(graph,operands[0],il)? {
+                            if let Some(layout)=selected_bitfield(graph,operands[0],il,catalog)? {
                                 Expr::StoreBitField(layout,address.unwrap(),rhs)
                             } else {
                                 let access=lvalue_memory_access(graph,operands[0],locals,il,catalog)?;
@@ -4126,6 +4479,10 @@ fn addressed_expr(expr:&Expr,found:&mut AddressedStorage) {
             for effect in effects {addressed_expr(effect,found);}
             addressed_expr(result,found);
         },
+        Expr::CfgBlock(block) => {
+            addressed_stmt(&block.inner.statements,found);
+            addressed_expr(&block.inner.result,found);
+        },
         Expr::AtomicCompareExchange{object,expected,desired,..} => {
             addressed_expr(object,found);
             addressed_expr(expected,found);
@@ -4234,8 +4591,17 @@ fn local_write(fb:&mut FunctionBuilder<'_>,vars:&[Variable],
     }
     Ok(normalized)
 }
-type CallValues = HashMap<crate::SymbolId,
-    (cranelift_codegen::ir::FuncRef,CAbi)>;
+struct CallValues<'a> {
+    map:HashMap<crate::SymbolId,(cranelift_codegen::ir::FuncRef,CAbi)>,
+    labels:HashMap<crate::SymbolId,Block>,
+    images:LocalImageValues<'a>,
+    result:Option<CAbiInt>,
+    next_temp:Cell<u32>,
+}
+impl std::ops::Deref for CallValues<'_> {
+    type Target=HashMap<crate::SymbolId,(cranelift_codegen::ir::FuncRef,CAbi)>;
+    fn deref(&self)->&Self::Target {&self.map}
+}
 type GlobalValues = HashMap<crate::SymbolId,
     (cranelift_codegen::ir::GlobalValue, CAbiInt, MemoryAccess)>;
 fn global_address(
@@ -4386,7 +4752,7 @@ fn emit_expr(
     e: &Expr, fb: &mut FunctionBuilder<'_>,
     params: &[cranelift_codegen::ir::Value], vars: &[Variable],
     globals: &GlobalValues, stack: &HashMap<usize,StackSlot>,
-    local_types: &[CAbiInt], calls: &CallValues,
+    local_types: &[CAbiInt], calls: &CallValues<'_>,
 ) -> Result<cranelift_codegen::ir::Value, CodegenError> {
     Ok(match e {
         Expr::Constant(v) => fb.ins().iconst(types::I64, *v),
@@ -4397,6 +4763,28 @@ fn emit_expr(
                 let _=emit_expr(effect,fb,params,vars,globals,stack,local_types,calls)?;
             }
             emit_expr(result,fb,params,vars,globals,stack,local_types,calls)?
+        }
+        Expr::CfgBlock(block) => {
+            let id=calls.next_temp.get();
+            let next=id.checked_add(1).ok_or_else(||invalid("CFG temporary variable overflow"))?;
+            calls.next_temp.set(next);
+            let result_var=Variable::from_u32(id);
+            fb.declare_var(result_var,types::I64);
+            let zero=fb.ins().iconst(types::I64,0);
+            fb.def_var(result_var,zero);
+            let join=fb.create_block();
+            let live=emit_body(&block.inner.statements,fb,params,vars,None,
+                local_types,calls.result,globals,stack,calls,
+                &calls.labels,None,&calls.images)?;
+            if live {
+                let value=emit_expr(&block.inner.result,fb,params,vars,
+                    globals,stack,local_types,calls)?;
+                fb.def_var(result_var,value);
+                fb.ins().jump(join,&[]);
+            }
+            fb.seal_block(join);
+            fb.switch_to_block(join);
+            fb.use_var(result_var)
         }
         Expr::VlaAlloc(_,call) => {
             // Lowered EDG call remains the single source of side effects.
@@ -4839,22 +5227,98 @@ fn use_bulk_initializer(bytes:usize)->bool { bytes>=64 }
 type LocalImageValues<'a> = HashMap<&'a [u8],cranelift_codegen::ir::GlobalValue>;
 
 fn local_constant_images(body:&[Stmt])->HashSet<&[u8]> {
+    enum Work<'a> { Stmts(&'a [Stmt]), Expr(&'a Expr) }
     let mut images=HashSet::new();
-    let mut pending=vec![body];
-    while let Some(chunk)=pending.pop() {
-        for stmt in chunk {
-            match stmt {
-                Stmt::InitializeAggregate(_,bytes) if use_bulk_initializer(bytes.len()) => {
-                    images.insert(bytes.as_slice());
+    let mut pending=vec![Work::Stmts(body)];
+    while let Some(work)=pending.pop() {
+        match work {
+            Work::Stmts(chunk)=>{
+                for stmt in chunk {
+                    match stmt {
+                        Stmt::InitializeAggregate(_,bytes) if use_bulk_initializer(bytes.len()) => {
+                            images.insert(bytes.as_slice());
+                        }
+                        Stmt::Store(_,e) | Stmt::Eval(e) | Stmt::Return(e) |
+                        Stmt::ReturnAggregate(_,e) => pending.push(Work::Expr(e)),
+                        Stmt::If(condition,yes,no)=>{
+                            pending.push(Work::Expr(condition));
+                            pending.push(Work::Stmts(yes));
+                            pending.push(Work::Stmts(no));
+                        }
+                        Stmt::While(condition,body)=>{
+                            pending.push(Work::Expr(condition));
+                            pending.push(Work::Stmts(body));
+                        }
+                        Stmt::DoWhile(body,condition)=>{
+                            pending.push(Work::Stmts(body));
+                            pending.push(Work::Expr(condition));
+                        }
+                        Stmt::Switch(selector,body,_)=>{
+                            pending.push(Work::Expr(selector));
+                            pending.push(Work::Stmts(body));
+                        }
+                        Stmt::For{init,condition,increment,body}=>{
+                            pending.push(Work::Stmts(init));
+                            if let Some(condition)=condition {pending.push(Work::Expr(condition));}
+                            pending.push(Work::Stmts(increment));
+                            pending.push(Work::Stmts(body));
+                        }
+                        _=>{}
+                    }
                 }
-                Stmt::If(_,yes,no)=>{pending.push(yes);pending.push(no);}
-                Stmt::While(_,body)|Stmt::DoWhile(body,_)|Stmt::Switch(_,body,_)=>{
-                    pending.push(body);
+            }
+            Work::Expr(expr)=>match expr {
+                Expr::CfgBlock(block)=>{
+                    pending.push(Work::Stmts(&block.inner.statements));
+                    pending.push(Work::Expr(&block.inner.result));
                 }
-                Stmt::For{init,body,increment,..}=>{
-                    pending.push(init);pending.push(body);pending.push(increment);
+                Expr::BlockValue(effects,result)=>{
+                    for effect in effects {pending.push(Work::Expr(effect));}
+                    pending.push(Work::Expr(result));
                 }
-                _=>{}
+                Expr::Call(_,_,args)=>{
+                    for arg in args {pending.push(Work::Expr(arg));}
+                }
+                Expr::CallIndirect(callee,_,args)=>{
+                    pending.push(Work::Expr(callee));
+                    for arg in args {pending.push(Work::Expr(arg));}
+                }
+                Expr::StoreAddress(_,a,b) | Expr::StoreQualified(_,_,a,b) |
+                Expr::AtomicStore(_,_,a,b) | Expr::AtomicFetch(_,_,_,a,b) |
+                Expr::StoreBitField(_,a,b) | Expr::CompoundBitField(_,_,_,a,b) |
+                Expr::CopyBytes(_,a,b) | Expr::CompoundAddress(_,_,_,a,b) |
+                Expr::PointerOffset(a,b,_) | Expr::StoreLocal(_,a,b) |
+                Expr::Add(a,b) | Expr::Sub(a,b) | Expr::Mul(a,b) |
+                Expr::IntegerBinary(_,a,b) | Expr::BitAnd(a,b) | Expr::BitOr(a,b) |
+                Expr::BitXor(a,b) | Expr::Compare(_,a,b) | Expr::UnsignedCompare(_,a,b) |
+                Expr::Sequence(a,b)=>{
+                    pending.push(Work::Expr(a));
+                    pending.push(Work::Expr(b));
+                }
+                Expr::AtomicCompareExchange{object,expected,desired,..}=>{
+                    pending.push(Work::Expr(object));
+                    pending.push(Work::Expr(expected));
+                    pending.push(Work::Expr(desired));
+                }
+                Expr::Conditional(a,b,c) | Expr::Select(a,b,c)=>{
+                    pending.push(Work::Expr(a));
+                    pending.push(Work::Expr(b));
+                    pending.push(Work::Expr(c));
+                }
+                Expr::LoadAddress(_,a) | Expr::LoadQualified(_,_,a) |
+                Expr::AtomicLoad(_,_,a) | Expr::PostQualified(_,_,_,a) |
+                Expr::CompoundQualified(_,_,_,_,a,_) | Expr::PackAggregate(_,a) |
+                Expr::MaterializeAggregate(_,a) |
+                Expr::LoadBitField(_,a) | Expr::PostBitField(_,_,a) |
+                Expr::PostAddress(_,_,a) | Expr::AssignGlobal(_,_,a) |
+                Expr::CompoundGlobal(_,_,_,_,a) | Expr::Neg(a) |
+                Expr::Normalize(_,a) | Expr::AssignLocal(_,_,a) |
+                Expr::CompoundLocal(_,_,_,_,a) | Expr::VlaAlloc(_,a) =>
+                    pending.push(Work::Expr(a)),
+                Expr::PostGlobal(..) | Expr::Constant(_) | Expr::Parameter(_) |
+                Expr::Local(_) | Expr::Global(_) | Expr::AddressGlobal(_) |
+                Expr::AddressFunction(_) | Expr::AddressLocal(_) | Expr::AtomicFence(_) |
+                Expr::PostLocal(..) => {}
             }
         }
     }
@@ -5001,7 +5465,7 @@ fn emit_body(
     outer: Option<LoopTargets<'_>>,
     local_types: &[CAbiInt], result: Option<CAbiInt>,
     globals: &GlobalValues,stack:&HashMap<usize,StackSlot>,
-    calls: &CallValues, labels:&HashMap<crate::SymbolId,Block>,
+    calls: &CallValues<'_>, labels:&HashMap<crate::SymbolId,Block>,
     switch_break:Option<Block>,
     images:&LocalImageValues,
 ) -> Result<bool, CodegenError> {
@@ -5619,7 +6083,7 @@ fn emit_routines_with_globals(
         addressed_stmt(&func.body,&mut addressed);
         let mut symbols:Vec<_>=addressed.routines.iter().copied().collect();
         symbols.sort_unstable_by_key(|s|s.0);
-        let call_values: CallValues = symbols.into_iter().map(|symbol| {
+        let call_map: HashMap<_,_> = symbols.into_iter().map(|symbol| {
             let call=call_catalog.get(&symbol)
                 .ok_or_else(||invalid("undeclared direct call target"))?;
             let (id,abi)=by_name.get(&call.name)
@@ -5687,6 +6151,15 @@ fn emit_routines_with_globals(
             if !label_ids.is_empty() {addressed.locals.extend(0..local_types.len());}
             let labels:HashMap<_,_>=label_ids.into_iter()
                 .map(|id|(id,fb.create_block())).collect();
+            let next_temp=u32::try_from(local_types.len())
+                .map_err(|_|invalid("too many locals for CFG temporary identity"))?;
+            let call_values=CallValues {
+                map:call_map,
+                labels,
+                images:image_values,
+                result:abi.result,
+                next_temp:Cell::new(next_temp),
+            };
             // Aggregate formal parameters are addressable C objects,
             // not SSA scalar values. Materialize exactly the native object
             // width from the incoming INTEGER-class register.
@@ -5757,7 +6230,7 @@ fn emit_routines_with_globals(
             }
             let body = emit_body(
                 &func.body, &mut fb, &params, &vars, None, &local_types, abi.result,
-                &global_values,&stack,&call_values,&labels,None,&image_values)?;
+                &global_values,&stack,&call_values,&call_values.labels,None,&call_values.images)?;
             if body {
                 if abi.result.is_none() {
                     fb.ins().return_(&[]);
@@ -5767,7 +6240,7 @@ fn emit_routines_with_globals(
             }
             // Source labels can receive forward and backward edges, including
             // branches from inside an if-arm. Seal only after emission is done.
-            for block in labels.values() {fb.seal_block(*block);}
+            for block in call_values.labels.values() {fb.seal_block(*block);}
             fb.finalize();
         }
         module.define_function(id,&mut context).map_err(|e| CodegenError::Backend(e.to_string()))?;
@@ -8074,16 +8547,18 @@ mod audit_native_bitfield_layout_tests {
             field(10,0,crate::TypeId(1),"a",0,0,5),
             field(11,1,crate::TypeId(5),"b",2,4,12),
         ]);
+        let calls=HashMap::new();
+        let catalog=LoweringCatalog::new(&il,&calls);
         let ordinary=dot_graph(
             crate::TypeId(3),crate::TypeId(1),crate::SymbolId(10));
-        assert_eq!(selected_bitfield(&ordinary,ExpressionId(0),&il).unwrap(),
+        assert_eq!(selected_bitfield(&ordinary,ExpressionId(0),&il,&catalog).unwrap(),
             Some(BitFieldLayout{
                 shift:0,width:5,bytes:1,signed:false,
                 access:MemoryAccess::Ordinary,unit_back:0,
             }));
         let volatile=dot_graph(
             crate::TypeId(3),crate::TypeId(1),crate::SymbolId(11));
-        assert_eq!(selected_bitfield(&volatile,ExpressionId(0),&il).unwrap(),
+        assert_eq!(selected_bitfield(&volatile,ExpressionId(0),&il,&catalog).unwrap(),
             Some(BitFieldLayout{
                 shift:20,width:12,bytes:4,signed:false,
                 access:MemoryAccess::Volatile,unit_back:2,
@@ -8095,9 +8570,11 @@ mod audit_native_bitfield_layout_tests {
         });
         anonymous_il.record_fields.push(union_field(
             20,0,crate::TypeId(1),"",0,3));
+        let anonymous_calls=HashMap::new();
+        let anonymous_catalog=LoweringCatalog::new(&anonymous_il,&anonymous_calls);
         let anonymous=dot_graph(
             crate::TypeId(4),crate::TypeId(1),crate::SymbolId(20));
-        let err=selected_bitfield(&anonymous,ExpressionId(0),&anonymous_il)
+        let err=selected_bitfield(&anonymous,ExpressionId(0),&anonymous_il,&anonymous_catalog)
             .expect_err("anonymous bitfield must not be addressable");
         assert!(matches!(err,CodegenError::InvalidFunction(msg)
             if msg.contains("anonymous bitfield is not addressable")));
@@ -8257,5 +8734,495 @@ mod switch_interval_tests {
         assert!(check_switch_segments(&[Stmt::Case(Some((-1,0)))],ty).is_err());
         let signed=CAbiInt{signed:true,..ty};
         assert!(check_switch_segments(&[Stmt::Case(Some((-1,0)))],signed).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod audit_retained_expression_tests {
+    use super::*;
+    use crate::graph::ExpressionNode;
+
+    fn raw_expr(semantic_id:u32)->u32 {
+        (0..4096).find(|&k|semantic(2,k)==semantic_id)
+            .expect("native expression kind")
+    }
+    fn raw_type(semantic_id:u32)->u32 {
+        (0..4096).find(|&k|semantic(4,k)==semantic_id)
+            .expect("native type kind")
+    }
+    fn raw_stmt(semantic_id:u32)->u32 {
+        (0..4096).find(|&k|semantic(1,k)==semantic_id)
+            .expect("native statement kind")
+    }
+    fn raw_dynamic(semantic_id:u32)->u32 {
+        (0..256).find(|&k|semantic(5,k)==semantic_id)
+            .expect("native dynamic-init kind")
+    }
+    fn raw_builtin(semantic_id:u32)->u32 {
+        (0..256).find(|&k|semantic(12,k)==semantic_id)
+            .expect("native builtin-operation kind")
+    }
+    fn base_il()->Il {
+        let mut il=Il::default();
+        let integer=raw_type(1);
+        il.types.extend([
+            crate::TypeDef{id:crate::TypeId(1),kind:integer,related_role:None,related:None},
+            crate::TypeDef{id:crate::TypeId(2),kind:integer,related_role:None,related:None},
+            crate::TypeDef{id:crate::TypeId(4),kind:raw_type(5),
+                related_role:Some(1),related:Some(crate::TypeId(1))},
+        ]);
+        il.c_integer_types.extend([
+            crate::CIntegerType{id:crate::TypeId(1),bits:64,signed:false,is_bool:false},
+            crate::CIntegerType{id:crate::TypeId(2),bits:32,signed:true,is_bool:false},
+        ]);
+        il.type_object_sizes.extend([
+            crate::TypeObjectSize{owner:crate::TypeId(1),bytes:8,alignment:8},
+            crate::TypeObjectSize{owner:crate::TypeId(2),bytes:4,alignment:4},
+        ]);
+        il
+    }
+    fn data(path:&str,kind:u32,ty:crate::TypeId)->crate::Expression {
+        crate::Expression {
+            function:"f".into(),statement_path:"s".into(),path:path.into(),
+            parent:(path!="0").then(|| "0".into()),kind,operator:None,
+            type_kind:None,reference:None,type_size:None,type_alignment:None,
+            constant_kind:None,constant_integer:None,related_type_role:None,
+            related_type_kind:None,type_id:Some(ty),symbol_id:None,
+        }
+    }
+    fn constant(value:i64,ty:crate::TypeId)->ExpressionNode {
+        let mut node=ExpressionNode{data:data("0.0",raw_expr(1),ty),parent:None,
+            operands:vec![],statement:crate::graph::StatementId(0)};
+        node.data.constant_integer=Some(value);
+        node
+    }
+    fn node(kind:u32,ty:crate::TypeId,name:&str)->ExpressionNode {
+        let mut n=ExpressionNode{data:data(name,kind,ty),parent:None,
+            operands:vec![],statement:crate::graph::StatementId(0)};
+        n.data.constant_integer=Some(0);
+        n
+    }
+    fn variant(il:&mut Il,kind:u32,payload:crate::NativeExpressionPayload) {
+        il.native_expression_variants.push(crate::NativeExpressionVariant{
+            owner:crate::NativeExpressionOwner::Statement{
+                function:"f".into(),statement_path:"s".into(),
+            },
+            path:"0".into(),expression_kind:kind,payload,
+        });
+    }
+    fn lower_one(il:Il, mut root:ExpressionNode,
+                 children:Vec<ExpressionNode>) -> Result<Expr,CodegenError> {
+        root.parent=None;
+        root.operands=(1..=children.len()).map(ExpressionId).collect();
+        let mut graph=Graph::default();
+        graph.expressions.push(root);
+        for (index,child) in children.into_iter().enumerate() {
+            let mut child=child;
+            child.parent=Some(ExpressionId(0));
+            child.data.path=format!("0.{index}");
+            graph.expressions.push(child);
+        }
+        let calls=HashMap::new();
+        let catalog=LoweringCatalog::new(&il,&calls);
+        let params=SymbolSlots::new(Vec::<crate::SymbolId>::new(),|s|*s);
+        let locals=SymbolSlots::new(Vec::<&crate::LocalVariable>::new(),|v|v.symbol);
+        lower_c_expression(&graph,ExpressionId(0),&params,&locals,&il,&catalog)
+    }
+    fn constant_value(expr:&Expr)->Option<i64> {
+        match expr {
+            Expr::Constant(v)=>Some(*v),
+            Expr::Normalize(_,inner)=>match inner.as_ref() {
+                Expr::Constant(v)=>Some(*v),
+                _=>None,
+            },
+            _=>None,
+        }
+    }
+
+    #[test]
+    fn retained_size_align_and_datasizeof_keep_distinct_layout_values() {
+        let mut il=base_il();
+        let kind=raw_expr(7);
+        variant(&mut il,kind,crate::NativeExpressionPayload::SizeOrAlignmentType(
+            Some(crate::TypeId(2))));
+        let result=lower_one(il.clone(),node(kind,crate::TypeId(1),"0"),vec![]).unwrap();
+        assert_eq!(constant_value(&result),Some(4));
+
+        let mut il=base_il();
+        let kind=raw_expr(9);
+        variant(&mut il,kind,crate::NativeExpressionPayload::SizeOrAlignmentType(
+            Some(crate::TypeId(1))));
+        let result=lower_one(il,node(kind,crate::TypeId(1),"0"),vec![]).unwrap();
+        assert_eq!(constant_value(&result),Some(8));
+
+        // sizeof(expr) uses the operand's type but never lowers the operand.
+        let mut il=base_il();
+        let kind=raw_expr(7);
+        variant(&mut il,kind,crate::NativeExpressionPayload::SizeOrAlignmentType(None));
+        let mut child=node(9999,crate::TypeId(2),"0.0");
+        child.data.constant_integer=None;
+        let result=lower_one(il,node(kind,crate::TypeId(1),"0"),vec![child]).unwrap();
+        assert_eq!(constant_value(&result),Some(4));
+
+        // A record with trailing padding: sizeof=12, datasizeof=9.
+        let mut il=base_il();
+        let char_ty=crate::TypeId(11);
+        let record=crate::TypeId(10);
+        il.types.extend([
+            crate::TypeDef{id:char_ty,kind:raw_type(1),related_role:None,related:None},
+            crate::TypeDef{id:record,kind:raw_type(7),related_role:None,related:None},
+        ]);
+        il.c_integer_types.push(crate::CIntegerType{
+            id:char_ty,bits:8,signed:true,is_bool:false,
+        });
+        il.type_object_sizes.extend([
+            crate::TypeObjectSize{owner:char_ty,bytes:1,alignment:1},
+            crate::TypeObjectSize{owner:record,bytes:12,alignment:4},
+        ]);
+        il.record_fields.extend([
+            crate::RecordField{owner:record,position:0,ty:char_ty,
+                symbol:crate::SymbolId(100),name:"c".into(),
+                byte_offset:0,bit_offset:0,bit_width:0},
+            crate::RecordField{owner:record,position:1,ty:crate::TypeId(2),
+                symbol:crate::SymbolId(101),name:"i".into(),
+                byte_offset:4,bit_offset:0,bit_width:0},
+            crate::RecordField{owner:record,position:2,ty:char_ty,
+                symbol:crate::SymbolId(102),name:"d".into(),
+                byte_offset:8,bit_offset:0,bit_width:0},
+        ]);
+        let data_kind=raw_expr(8);
+        variant(&mut il,data_kind,crate::NativeExpressionPayload::SizeOrAlignmentType(
+            Some(record)));
+        let data=lower_one(il.clone(),node(data_kind,crate::TypeId(1),"0"),vec![]).unwrap();
+        assert_eq!(constant_value(&data),Some(9));
+        let mut il2=il;
+        il2.native_expression_variants.clear();
+        let size_kind=raw_expr(7);
+        variant(&mut il2,size_kind,crate::NativeExpressionPayload::SizeOrAlignmentType(
+            Some(record)));
+        let size=lower_one(il2,node(size_kind,crate::TypeId(1),"0"),vec![]).unwrap();
+        assert_eq!(constant_value(&size),Some(12));
+        assert_ne!(raw_expr(7),raw_expr(8));
+        assert_ne!(raw_expr(8),raw_expr(9));
+
+        // Missing/wrong metadata and malformed operand arity fail closed.
+        let mut missing=base_il();
+        assert!(lower_one(missing.clone(),node(raw_expr(7),crate::TypeId(1),"0"),vec![]).is_err());
+        let kind=raw_expr(7);
+        variant(&mut missing,kind,crate::NativeExpressionPayload::TypeOperand(
+            Some(crate::TypeId(2))));
+        assert!(lower_one(missing,node(kind,crate::TypeId(1),"0"),vec![]).is_err());
+        let mut wrong=base_il();
+        variant(&mut wrong,kind,crate::NativeExpressionPayload::SizeOrAlignmentType(
+            Some(crate::TypeId(2))));
+        assert!(lower_one(wrong,node(kind,crate::TypeId(1),"0"),
+            vec![constant(1,crate::TypeId(2))]).is_err());
+        assert!(lower_one(base_il(),node(raw_expr(10),crate::TypeId(1),"0"),vec![]).is_err());
+        let mut narrow=base_il();
+        variant(&mut narrow,size_kind,crate::NativeExpressionPayload::SizeOrAlignmentType(
+            Some(crate::TypeId(2))));
+        assert!(lower_one(narrow,node(size_kind,crate::TypeId(2),"0"),vec![]).is_err());
+    }
+
+    #[test]
+    fn retained_choose_and_generic_select_without_lowering_unselected_arms() {
+        let cond=constant(1,crate::TypeId(2));
+        let selected=constant(42,crate::TypeId(1));
+        let mut unsupported=node(9999,crate::TypeId(1),"0.2");
+        unsupported.data.constant_integer=None;
+        let mut il=base_il();
+        let kind=raw_expr(13);
+        variant(&mut il,kind,crate::NativeExpressionPayload::BuiltinChooseFirst(true));
+        let result=lower_one(il.clone(),node(kind,crate::TypeId(1),"0"),
+            vec![cond,selected,unsupported]).unwrap();
+        assert_eq!(constant_value(&result),Some(42));
+        assert!(lower_one(il.clone(),node(kind,crate::TypeId(1),"0"),
+            vec![constant(0,crate::TypeId(2)),constant(1,crate::TypeId(1))]).is_err());
+        let mut wrong_payload=base_il();
+        variant(&mut wrong_payload,kind,crate::NativeExpressionPayload::TypeOperand(None));
+        assert!(lower_one(wrong_payload,node(kind,crate::TypeId(1),"0"),
+            vec![constant(1,crate::TypeId(2)),constant(2,crate::TypeId(1)),
+                 constant(3,crate::TypeId(1))]).is_err());
+        let mut mismatch=base_il();
+        variant(&mut mismatch,kind,crate::NativeExpressionPayload::BuiltinChooseFirst(true));
+        assert!(lower_one(mismatch,node(kind,crate::TypeId(1),"0"),
+            vec![constant(1,crate::TypeId(2)),constant(2,crate::TypeId(2)),
+                 constant(3,crate::TypeId(1))]).is_err());
+
+        // Generic selected operand ordinal is the direct owned child index.
+        let mut unsupported_generic=node(9999,crate::TypeId(1),"0.3");
+        unsupported_generic.data.constant_integer=None;
+        let type_operand=ExpressionNode{data:data("0.1",raw_expr(10),crate::TypeId(2)),
+            parent:None,operands:vec![],statement:crate::graph::StatementId(0)};
+        let mut il=base_il();
+        let kind=raw_expr(12);
+        variant(&mut il,kind,crate::NativeExpressionPayload::GenericSelectedOperand(2));
+        let result=lower_one(il.clone(),node(kind,crate::TypeId(1),"0"),
+            vec![constant(0,crate::TypeId(2)),type_operand.clone(),
+                 constant(7,crate::TypeId(1)),unsupported_generic]).unwrap();
+        assert_eq!(constant_value(&result),Some(7));
+        for ordinal in [0u32,3,9] {
+            let mut bad=base_il();
+            variant(&mut bad,kind,
+                crate::NativeExpressionPayload::GenericSelectedOperand(ordinal));
+            assert!(lower_one(bad,node(kind,crate::TypeId(1),"0"),
+                vec![constant(0,crate::TypeId(2)),constant(7,crate::TypeId(1)),
+                     constant(8,crate::TypeId(1))]).is_err());
+        }
+        let mut bad_selected=base_il();
+        variant(&mut bad_selected,kind,
+            crate::NativeExpressionPayload::GenericSelectedOperand(1));
+        assert!(lower_one(bad_selected,node(kind,crate::TypeId(1),"0"),
+            vec![constant(0,crate::TypeId(2)),type_operand,
+                 constant(7,crate::TypeId(1))]).is_err());
+        let mut duplicate=base_il();
+        variant(&mut duplicate,kind,crate::NativeExpressionPayload::GenericSelectedOperand(1));
+        variant(&mut duplicate,kind,crate::NativeExpressionPayload::GenericSelectedOperand(2));
+        assert!(lower_one(duplicate,node(kind,crate::TypeId(1),"0"),
+            vec![constant(0,crate::TypeId(2)),constant(7,crate::TypeId(1))]).is_err());
+    }
+
+    #[test]
+    fn retained_temp_init_requires_a_safe_scalar_expression() {
+        let temp_kind=raw_expr(14);
+        let expression_kind=raw_dynamic(3);
+        let mut il=base_il();
+        variant(&mut il,temp_kind,
+            crate::NativeExpressionPayload::DynamicInitializer{kind:expression_kind,flags:2});
+        let result=lower_one(il,node(temp_kind,crate::TypeId(1),"0"),
+            vec![constant(9,crate::TypeId(1))]).unwrap();
+        assert_eq!(constant_value(&result),Some(9));
+
+        for flags in [1u32,4,8,16,32,64] {
+            let mut il=base_il();
+            variant(&mut il,temp_kind,
+                crate::NativeExpressionPayload::DynamicInitializer{kind:expression_kind,flags});
+            assert!(lower_one(il,node(temp_kind,crate::TypeId(1),"0"),
+                vec![constant(9,crate::TypeId(1))]).is_err());
+        }
+        let mut il=base_il();
+        variant(&mut il,temp_kind,
+            crate::NativeExpressionPayload::DynamicInitializer{
+                kind:raw_dynamic(1),flags:0,
+            });
+        assert!(lower_one(il,node(temp_kind,crate::TypeId(1),"0"),
+            vec![constant(9,crate::TypeId(1))]).is_err());
+        let mut il=base_il();
+        variant(&mut il,temp_kind,
+            crate::NativeExpressionPayload::DynamicInitializer{kind:expression_kind,flags:0});
+        assert!(lower_one(il.clone(),node(temp_kind,crate::TypeId(1),"0"),vec![]).is_err());
+        assert!(lower_one(il,node(temp_kind,crate::TypeId(1),"0"),
+            vec![constant(9,crate::TypeId(2))]).is_err());
+    }
+
+    #[test]
+    fn retained_builtin_addressof_lowers_lvalue_but_other_operations_fail_closed() {
+        let mut il=base_il();
+        il.symbols.push(crate::Symbol{id:crate::SymbolId(7),kind:2,name:"g".into()});
+        il.global_variables.push(crate::GlobalVariable{
+            symbol:crate::SymbolId(7),linkage:3,explicit_initializer:false,
+            thread_local:false,local_to_function:false,
+        });
+        il.symbol_types.push(crate::SymbolType{
+            symbol:crate::SymbolId(7),ty:crate::TypeId(1),
+        });
+        let kind=raw_expr(11);
+        let addressof=raw_builtin(1);
+        variant(&mut il,kind,crate::NativeExpressionPayload::BuiltinOperation(addressof));
+        let mut child=node(raw_expr(2),crate::TypeId(1),"0.0");
+        child.data.constant_integer=None;
+        child.data.symbol_id=Some(crate::SymbolId(7));
+        let result=lower_one(il.clone(),node(kind,crate::TypeId(4),"0"),vec![child]).unwrap();
+        assert!(matches!(&result,Expr::Normalize(_,inner) if
+            matches!(inner.as_ref(),Expr::AddressGlobal(crate::SymbolId(7)))));
+
+        for raw in [raw_builtin(2),0u32] {
+            let mut bad=base_il();
+            variant(&mut bad,kind,crate::NativeExpressionPayload::BuiltinOperation(raw));
+            assert!(lower_one(bad,node(kind,crate::TypeId(4),"0"),
+                vec![constant(1,crate::TypeId(1))]).is_err());
+        }
+        let mut bad=base_il();
+        variant(&mut bad,kind,crate::NativeExpressionPayload::BuiltinOperation(addressof));
+        assert!(lower_one(bad,node(kind,crate::TypeId(4),"0"),
+            vec![constant(1,crate::TypeId(1)),constant(2,crate::TypeId(1))]).is_err());
+    }
+
+    #[test]
+    fn retained_gnu_block_requires_unique_terminal_result_and_safe_lifetimes() {
+        let make_il=|| {
+            let mut il=base_il();
+            il.symbols.push(crate::Symbol{id:crate::SymbolId(1),kind:1,name:"f".into()});
+            il
+        };
+        let result_expr=ExpressionNode{
+            data:{
+                let mut d=data("0",raw_expr(1),crate::TypeId(1));
+                d.statement_path="0.block.0".into();
+                d.constant_integer=Some(11);
+                d
+            },
+            parent:None,operands:vec![],statement:crate::graph::StatementId(1),
+        };
+        let make_graph=|| {
+            let mut graph=Graph::default();
+            graph.statements.extend([
+                crate::graph::StatementNode{
+                    data:crate::Statement{function:"f".into(),path:"0".into(),
+                        parent:None,kind:raw_stmt(2)},
+                    parent:None,children:vec![crate::graph::StatementId(1)],
+                    expression:None,
+                },
+                crate::graph::StatementNode{
+                    data:crate::Statement{function:"f".into(),path:"0.block.0".into(),
+                        parent:Some("0".into()),kind:raw_stmt(12)},
+                    parent:Some(crate::graph::StatementId(0)),children:vec![],
+                    expression:Some(ExpressionId(0)),
+                },
+            ]);
+            graph.expressions.push(result_expr.clone());
+            graph
+        };
+        let il=make_il();
+        let graph=make_graph();
+        let calls=HashMap::new();
+        let catalog=LoweringCatalog::new(&il,&calls);
+        let params=SymbolSlots::new(Vec::<crate::SymbolId>::new(),|s|*s);
+        let locals=SymbolSlots::new(Vec::<&crate::LocalVariable>::new(),|v|v.symbol);
+        let expr=lower_gnu_block(&graph,crate::graph::StatementId(0),
+            crate::TypeId(1),&params,&locals,&il,&catalog).unwrap();
+        assert!(matches!(&expr,Expr::CfgBlock(block) if block.inner.statements.is_empty()));
+
+        let mut empty=make_graph();
+        empty.statements[0].children.clear();
+        assert!(lower_gnu_block(&empty,crate::graph::StatementId(0),
+            crate::TypeId(1),&params,&locals,&il,&catalog).is_err());
+
+        let mut duplicate=make_graph();
+        let mut second=duplicate.statements[1].clone();
+        second.data.path="0.block.1".into();
+        duplicate.statements.push(second);
+        duplicate.statements[0].children.push(crate::graph::StatementId(2));
+        assert!(lower_gnu_block(&duplicate,crate::graph::StatementId(0),
+            crate::TypeId(1),&params,&locals,&il,&catalog).is_err());
+
+        assert!(lower_gnu_block(&graph,crate::graph::StatementId(0),
+            crate::TypeId(2),&params,&locals,&il,&catalog).is_err());
+
+        let mut lifetime=il.clone();
+        lifetime.native_dynamic_init_identities.push(crate::NativeDynamicInitIdentity{
+            routine:crate::SymbolId(1),context:1,position:0,
+            path:Some("0.block.0".into()),destruction_region:None,id:1,
+            kind:3,flags:8,lifetime:None,expression_lifetime:None,has_variable:false,
+        });
+        let catalog=LoweringCatalog::new(&lifetime,&calls);
+        assert!(lower_gnu_block(&graph,crate::graph::StatementId(0),
+            crate::TypeId(1),&params,&locals,&lifetime,&catalog).is_err());
+
+        let mut cleanup=base_il();
+        cleanup.local_variables.push(crate::LocalVariable{
+            routine:crate::SymbolId(1),scope:0,symbol:crate::SymbolId(9),
+            ty:crate::TypeId(1),storage_class:3,compiler_generated:false,
+            static_storage:false,structured_binding:false,handler_parameter:false,
+            cleanup:Some(crate::SymbolId(2)),
+        });
+        assert!(cfg_local_type(&cleanup,&cleanup.local_variables[0]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod audit_retained_expression_oracle_tests {
+    use std::process::Command;
+
+    #[test]
+    fn gcc_execution_oracle_covers_retained_expressions_and_gnu_blocks() {
+        let dir=std::env::temp_dir().join(format!(
+            "edg-retained-expressions-{}-{:?}",
+            std::process::id(),std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source=dir.join("retained.c");
+        std::fs::write(&source,r#"
+extern long side(void);
+long choose_side(long x){ return __builtin_choose_expr(1, x+10, side()); }
+long choose_false(long x){ return __builtin_choose_expr(0, side(), x+20); }
+long choose_lvalue(long x){ long y=0; __builtin_choose_expr(1, y, x)=7; return y; }
+long se_branch(long x){
+  return ({ long y=x; if (y>3) y+=2; else y-=1; while (y<10) y++; y; });
+}
+long se_loop(long x){
+  return ({ long i=0,s=0; for(i=0;i<x;i++){
+    if(i==2) continue; if(i==5) break; s+=i; } s; });
+}
+long se_goto(long x){ return ({ long y=x; if(y) goto done; y=7; done: y; }); }
+long se_switch(long x){
+  return ({ long r=0; switch(x){ case 1: r=10; break; case 2: r=20; break;
+    default: r=30; } r; });
+}
+long se_return(long x){ return ({ if(x) return 3; x+1; }); }
+struct S { long a; long b; };
+long cl_struct(void){ struct S *p=&(struct S){3,4}; return p->a+p->b; }
+long cl_arr(long x){ return ((long[]){x, x+1})[1]; }
+long gen(long x){ return _Generic(x, long: x+1, default: side()); }
+long sizes(long x){ return sizeof(x)+sizeof(int)+__alignof__(long)+_Alignof(short); }
+"#).unwrap();
+        let compiled=crate::compile(&[
+            "edgcpfe","--gcc","--c11","--no_strict_gnu",
+            "--gnu_version","150300",source.to_str().unwrap(),
+        ]).expect("EDG snapshot for retained C expressions");
+        assert_eq!(compiled.status,0);
+        let object=crate::codegen::emit_edg_object(&compiled.il)
+            .expect("retained C expressions must lower through Cranelift CFG");
+        let object_path=dir.join("retained.o");
+        let driver=dir.join("driver.c");
+        let executable=dir.join("retained-test");
+        std::fs::write(&object_path,&object).unwrap();
+        std::fs::write(&driver,r#"
+#include <stdlib.h>
+extern long side(void);
+long side(void){ abort(); }
+long choose_side(long); long choose_false(long); long choose_lvalue(long);
+long se_branch(long); long se_loop(long); long se_goto(long);
+long se_switch(long); long se_return(long); long cl_struct(void);
+long cl_arr(long); long gen(long); long sizes(long);
+int main(void){
+  if(choose_side(1)!=11) abort();
+  if(choose_false(1)!=21) abort();
+  if(choose_lvalue(99)!=7) abort();
+  if(se_branch(1)!=10 || se_branch(5)!=10 || se_branch(100)!=102) abort();
+  if(se_loop(10)!=8 || se_loop(3)!=1) abort();
+  if(se_goto(0)!=7 || se_goto(2)!=2) abort();
+  if(se_switch(1)!=10 || se_switch(2)!=20 || se_switch(3)!=30) abort();
+  if(se_return(0)!=1 || se_return(5)!=3) abort();
+  if(cl_struct()!=7 || cl_arr(7)!=8) abort();
+  if(gen(7)!=8) abort();
+  if(sizes(0)!=22) abort();
+  return 0;
+}
+"#).unwrap();
+        let cc=Command::new("gcc").arg("-std=c11").arg(&object_path)
+            .arg(&driver).arg("-o").arg(&executable).output().unwrap();
+        assert!(cc.status.success(),"GCC link failed: {}",
+            String::from_utf8_lossy(&cc.stderr));
+        let run=Command::new(&executable).output().unwrap();
+        assert!(run.status.success(),"retained expression oracle failed");
+        let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detached_supplemental_statement_expression_fails_closed() {
+        let dir=std::env::temp_dir().join(format!(
+            "edg-detached-statement-expression-{}-{:?}",
+            std::process::id(),std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source=dir.join("detached.c");
+        std::fs::write(&source,
+            "long f(long x){ long y = ({ x + 1; }); return y; }\n").unwrap();
+        let result=crate::compile(&[
+            "edgcpfe","--gcc","--c11","--no_strict_gnu",
+            "--gnu_version","150300",source.to_str().unwrap(),
+        ]);
+        assert!(matches!(result,Err(crate::Error::MalformedCallback)),
+            "detached supplemental statement-expression block must fail closed");
+        let _=std::fs::remove_dir_all(&dir);
     }
 }

@@ -7,6 +7,20 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
+/// A complete statement-expression CFG lowered by the reference backend.
+/// The statements and final value are owned by the CFG lowering module;
+/// evaluation uses that CFG's real branches and joins rather than an eager
+/// select or a flat prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockValue {
+    inner: Box<cfg::BlockBody>,
+}
+impl BlockValue {
+    pub(crate) fn new(inner: cfg::BlockBody) -> Self {
+        Self { inner: Box::new(inner) }
+    }
+}
+
 /// An explicitly typed integer-only reference program.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Function {
@@ -101,6 +115,8 @@ pub enum Expr {
     /// Straight-line GNU statement-expression block: execute all prefix
     /// expressions exactly once, then evaluate the final block value.
     BlockValue(Vec<Expr>, Box<Expr>),
+    /// Structured GNU statement-expression block with full source CFG.
+    CfgBlock(Box<BlockValue>),
     AssignGlobal(crate::SymbolId, CAbiInt, Box<Expr>),
     CompoundGlobal(crate::SymbolId, CAbiInt, CAbiInt, CCompoundOp, Box<Expr>),
     PostGlobal(crate::SymbolId, CAbiInt, i64),
@@ -309,7 +325,7 @@ fn emit_expr(
         }
         Expr::Conditional(..) | Expr::AssignLocal(..) |
         Expr::CompoundLocal(..) | Expr::PostLocal(..) |
-        Expr::Global(..) | Expr::Call(..) | Expr::CallIndirect(..) | Expr::VlaAlloc(..) | Expr::AddressFunction(..) | Expr::BlockValue(..) | Expr::AddressGlobal(..) | Expr::AddressLocal(..) |
+        Expr::Global(..) | Expr::Call(..) | Expr::CallIndirect(..) | Expr::VlaAlloc(..) | Expr::AddressFunction(..) | Expr::BlockValue(..) | Expr::CfgBlock(..) | Expr::AddressGlobal(..) | Expr::AddressLocal(..) |
         Expr::LoadAddress(..) | Expr::StoreAddress(..) |
         Expr::LoadQualified(..) | Expr::StoreQualified(..) |
         Expr::AtomicLoad(..) | Expr::AtomicStore(..) |
@@ -567,7 +583,7 @@ fn checked_local(
 /// proper Cranelift blocks, branches and phi handling are implemented.
 fn contains_local_write(expr: &Expr) -> bool {
     match expr {
-        Expr::Call(..) | Expr::CallIndirect(..) | Expr::VlaAlloc(..) | Expr::BlockValue(..) |
+        Expr::Call(..) | Expr::CallIndirect(..) | Expr::VlaAlloc(..) | Expr::BlockValue(..) | Expr::CfgBlock(..) |
         Expr::StoreAddress(..) | Expr::StoreQualified(..) |
         Expr::AtomicLoad(..) | Expr::AtomicStore(..) |
         Expr::AtomicFetch(..) | Expr::AtomicFence(..) |

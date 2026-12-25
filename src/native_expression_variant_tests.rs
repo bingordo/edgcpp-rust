@@ -938,3 +938,27 @@ fn symbolic_address_decoder_rejects_invalid_records() {
     send_address(&mut state,fields);
     assert!(state.malformed);
 }
+
+#[test]
+fn retained_c_expression_and_initializer_kinds_have_distinct_semantic_ids() {
+    let mut semantics:Vec<u32>=(10..=16)
+        .map(|semantic_id| {
+            (0..4096).find(|&kind| graph::native_expression_kind(kind)==semantic_id)
+                .unwrap_or_else(|| panic!("missing native expression semantic id {semantic_id}"))
+        }).collect();
+    assert_eq!(semantics.len(),7);
+    semantics.sort_unstable();
+    semantics.dedup();
+    assert_eq!(semantics.len(),7);
+    let raw_sizeof=graph::native_expression_kind(
+        (0..4096).find(|&k| graph::native_expression_kind(k)==7).unwrap());
+    assert_ne!(raw_sizeof,0);
+    let mut dynamic:Vec<u32>=(1..=8)
+        .map(|semantic_id| (0..256)
+            .find(|&kind| graph::native_initializer_kind(kind)==semantic_id)
+            .unwrap_or_else(|| panic!("missing dynamic-init semantic id {semantic_id}")))
+        .collect();
+    dynamic.sort_unstable();
+    dynamic.dedup();
+    assert_eq!(dynamic.len(),8);
+}
