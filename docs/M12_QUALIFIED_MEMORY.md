@@ -71,7 +71,7 @@ ordered writes and sequentially consistent atomic scalar reads/writes.
 `m12_atomic_rejected.c` guards unsupported CAS-loop arithmetic;
 `m12_qualified_indirect_rejected.c` and
 `m12_atomic_rejected.c` guard unsupported atomic pointer objects;
-`m12_unsupported_indirect.c` guards volatile bitfields.
+`m12_unsupported_indirect.c` guards packed/misaligned volatile bitfields.
 
 Full M12 completion requires native target and `bingordo/compiler` support
 for precise ordering, true volatile load/store primitives, and concurrent
@@ -166,10 +166,25 @@ and does not claim complete C11 `stdatomic.h` API support.
 **Qualified fields:** Source-qualified volatile and atomic integer members
 of ordinary struct/union object lvalues use the same effectful scalar access
 path. EDG field identities and native offsets/alignments are mandatory;
-packed/misaligned atomic members and qualified bitfields are rejected. This
-does not yet allow volatile-qualified aggregate bases, atomic aggregate copies,
-or volatile bitfield storage-unit semantics. Existing array, ordinary member
+packed/misaligned atomic members are rejected. Existing array, ordinary member
 and scalar behavior remains covered by the full regression suite.
+
+**Bitfield layout barriers and qualified access (issue #465):** Native
+unnamed padding bitfields and zero-width `T : 0` layout barriers are validated
+against EDG's exact object size, alignment and byte/bit offsets; they occupy
+only their native layout ranges and are never addressable or consumed by
+aggregate initializers. Named ordinary bitfields keep exact occupied-byte-span
+access. Named `volatile` bitfields are supported when the declared integer's
+1/2/4/8-byte storage unit is naturally aligned and the field fits wholly
+within that unit; reads/writes/RMW use effectful seq-cst atomic loads/stores
+on the exact storage unit, and compound/postfix updates perform one
+unit read-modify-write cycle. Packed or misaligned volatile bitfields,
+volatile bitfields crossing their derived unit, qualified unnamed bitfields
+and any atomic bitfield metadata fail closed before ELF emission. C forbids
+`_Atomic` bitfields at the front end, so atomic support remains an explicit
+rejection rather than a silent non-atomic access. Volatile-qualified aggregate
+bases, aggregate copies containing qualified fields, genuine MMIO semantics
+and non-standard/overlong bitfields remain unsupported.
 
 **Checks:** Native/GCC differential for explicit load/store/exchange/fetch,
 strong/weak CAS and expected-value updates, relaxed/acquire/release/acq_rel/SC
@@ -183,8 +198,10 @@ records, concurrency and store buffering. ELF is scanned to prevent unresolved
 full native API integration, including other types/runtime orders;
 (2) a real volatile-MMIO primitive or verified runtime fallback, preserving
 device access count/width without treating device registers as cache-coherent
-RAM atomics; (3) qualified bitfield and aggregate operations, and inherited
-qualifiers where legal; (4) a complete EDG→`bingordo/compiler` SSA producer
+RAM atomics; (3) remaining qualified aggregate operations, volatile aggregate
+copies and inherited qualifiers where legal (naturally aligned volatile
+bitfield access and anonymous/zero-width layout barriers are now checked in
+issue #465); (4) a complete EDG→`bingordo/compiler` SSA producer
 and backend legalization. The `compiler` repository now has a checked
 `crates/ir/src/source_memory.rs` contract with conservative target preflight
 ([compiler CI 41781136545](https://github.com/bingordo/compiler/actions/runs/41781136545)),

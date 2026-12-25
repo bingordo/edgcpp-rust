@@ -130,12 +130,18 @@ pub enum Expr {
 
 /// Native EDG bitfield position relative to the first addressed byte.
 /// Width/byte range are verified against the complete record layout.
+/// Ordinary accesses touch exactly the occupied byte span. Volatile
+/// accesses use the exact declared integer storage unit so the effectful
+/// memory operation has its native width and alignment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BitFieldLayout {
     pub shift: u8,
     pub width: u8,
     pub bytes: u8,
     pub signed: bool,
+    pub access: MemoryAccess,
+    /// Bytes from the field's first occupied byte back to its storage unit.
+    pub unit_back: u8,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1157,6 +1157,9 @@ fn selected_field_access(
     let fields=checked_record_fields(il,owner)?;
     let field=fields.into_iter().find(|f|f.symbol==symbol)
         .ok_or_else(||invalid("member identity not in native record"))?;
+    if field.name.is_empty() {
+        return Err(invalid("unnamed EDG record field is not selectable"));
+    }
     scalar_memory_access(il,field.ty)
 }
 /// Preserve a direct automatic object's declared qualifiers even when
@@ -1423,6 +1426,93 @@ fn checked_record_fields<'a>(
     fields.sort_by_key(|f|f.position);
     Ok(fields)
 }
+/// A native bitfield is either a nonzero-width/offset bitfield (including
+/// unnamed padding fields) or an unnamed integer field with zero width, which
+/// is the layout barrier emitted for `T : 0;`. Anonymous record members also
+/// have empty names but are not bitfields.
+fn is_native_bitfield(field:&crate::RecordField, field_kind:u32)->bool {
+    field.bit_width!=0 || field.bit_offset!=0 ||
+        (field.name.is_empty() && field_kind==1)
+}
+/// Build the exact access layout for one validated native bitfield.
+/// Ordinary fields touch only their occupied byte span. Volatile fields use
+/// the full declared integer storage unit so the effectful memory operation
+/// has native width and natural alignment; anything else fails closed.
+fn checked_bitfield_layout(
+    il:&Il, field:&crate::RecordField, owner_alignment:u64,
+    owner_size:u64, access:MemoryAccess,
+)->Result<BitFieldLayout,CodegenError> {
+    let ty=canonical_abi_type(il,field.ty)?;
+    let def=il.types.iter().find(|t|t.id==ty)
+        .ok_or_else(||invalid("bitfield type missing"))?;
+    if semantic(4,def.kind)!=1 {
+        return Err(invalid("bitfield must have an integer type"));
+    }
+    let info=il.c_integer_types.iter().find(|t|t.id==ty)
+        .ok_or_else(||invalid("bitfield lacks EDG integer type"))?;
+    if field.bit_width==0 {
+        return Err(invalid("zero-width bitfield has no access layout"));
+    }
+    if !matches!(info.bits,8|16|32|64) ||
+        field.bit_width>u32::from(info.bits) ||
+        field.bit_offset>=8 || field.bit_offset+field.bit_width>64 {
+        return Err(invalid("unsupported native bitfield width/position"));
+    }
+    match access {
+        MemoryAccess::Ordinary => {
+            let bytes=u8::try_from((field.bit_offset+field.bit_width).div_ceil(8))
+                .map_err(|_|invalid("native bitfield span not representable"))?;
+            Ok(BitFieldLayout {
+                shift:field.bit_offset as u8,
+                width:field.bit_width as u8,
+                bytes,
+                signed:info.signed,
+                access:MemoryAccess::Ordinary,
+                unit_back:0,
+            })
+        }
+        MemoryAccess::Volatile => {
+            if field.name.is_empty() {
+                return Err(invalid("qualified unnamed bitfield unsupported"));
+            }
+            let unit_bytes=u64::from(info.bits/8);
+            if owner_alignment<unit_bytes {
+                return Err(invalid(
+                    "volatile bitfield storage unit is not naturally aligned"));
+            }
+            let start_bit=u128::from(field.byte_offset)*8+u128::from(field.bit_offset);
+            let unit_bits=u128::from(info.bits);
+            let unit_start_bits=(start_bit/unit_bits)*unit_bits;
+            let unit_start=u64::try_from(unit_start_bits/8)
+                .map_err(|_|invalid("volatile bitfield unit offset overflows"))?;
+            let shift=u8::try_from(start_bit-unit_start_bits)
+                .map_err(|_|invalid("volatile bitfield shift not representable"))?;
+            if u32::from(shift)+field.bit_width>u32::from(info.bits) {
+                return Err(invalid("volatile bitfield crosses its storage unit"));
+            }
+            if unit_start.checked_add(unit_bytes)
+                .is_none_or(|end| end>owner_size) {
+                return Err(invalid("volatile bitfield storage unit exceeds record"));
+            }
+            if unit_start>field.byte_offset ||
+                field.byte_offset-unit_start>=unit_bytes {
+                return Err(invalid("volatile bitfield unit offset not representable"));
+            }
+            Ok(BitFieldLayout {
+                shift,
+                width:u8::try_from(field.bit_width)
+                    .map_err(|_|invalid("native bitfield width not representable"))?,
+                bytes:u8::try_from(unit_bytes)
+                    .map_err(|_|invalid("volatile bitfield unit width not representable"))?,
+                signed:info.signed,
+                access:MemoryAccess::Volatile,
+                unit_back:u8::try_from(field.byte_offset-unit_start)
+                    .map_err(|_|invalid("volatile bitfield unit offset not representable"))?,
+            })
+        }
+        MemoryAccess::Atomic => Err(invalid("atomic bitfield access unsupported")),
+    }
+}
 fn validate_record_fields(
     il:&Il, owner:crate::TypeId, fields:&mut [&crate::RecordField],
     sizes:&HashMap<crate::TypeId,u64>,
@@ -1457,23 +1547,32 @@ fn validate_record_fields(
         let def=il.types.iter().find(|t|t.id==field_type)
             .ok_or_else(||invalid("record field type missing"))?;
         let field_kind=semantic(4,def.kind);
-        let is_bitfield=field.bit_width!=0 || field.bit_offset!=0;
+        let is_bitfield=is_native_bitfield(field,field_kind);
+        if field.name.is_empty() && !is_bitfield {
+            return Err(invalid("anonymous/unnamed non-bitfield record member unsupported"));
+        }
         if access==MemoryAccess::Ordinary {
             check_plain_storage_type(il,field.ty)?;
         } else {
-            // C volatile bitfields need exact-width volatile unit access;
-            // atomic bitfield operations are not supported by this target.
             if is_bitfield {
-                return Err(invalid("qualified bitfield RMW unsupported"));
-            }
-            let size=*sizes.get(&field_type).ok_or_else(||invalid("missing validated field size"))?;
-            if field_kind!=1 || !matches!(size,1|2|4|8) ||
-                native_alignment<size || field.byte_offset%size!=0 ||
-                il.type_object_sizes.iter().find(|l|l.owner==field_type)
-                    .is_none_or(|l|l.bytes!=size || l.alignment==0 ||
-                        !l.alignment.is_power_of_two() || l.alignment<size ||
-                        size%l.alignment!=0) {
-                return Err(invalid("qualified field needs naturally aligned integer storage"));
+                if access==MemoryAccess::Atomic {
+                    return Err(invalid("atomic bitfield access unsupported"));
+                }
+                if field.bit_width!=0 && field.name.is_empty() {
+                    return Err(invalid("qualified unnamed bitfield unsupported"));
+                }
+            } else {
+                // Qualified scalar fields require the exact declared integer
+                // storage to be naturally aligned.
+                let size=*sizes.get(&field_type).ok_or_else(||invalid("missing validated field size"))?;
+                if field_kind!=1 || !matches!(size,1|2|4|8) ||
+                    native_alignment<size || field.byte_offset%size!=0 ||
+                    il.type_object_sizes.iter().find(|l|l.owner==field_type)
+                        .is_none_or(|l|l.bytes!=size || l.alignment==0 ||
+                            !l.alignment.is_power_of_two() || l.alignment<size ||
+                            size%l.alignment!=0) {
+                    return Err(invalid("qualified field needs naturally aligned integer storage"));
+                }
             }
         }
         let (end,bit_start,bit_end)=if is_bitfield {
@@ -1482,17 +1581,27 @@ fn validate_record_fields(
             }
             let info=il.c_integer_types.iter().find(|t|t.id==field_type)
                 .ok_or_else(||invalid("bitfield lacks EDG integer type"))?;
-            if !matches!(info.bits,8|16|32|64) ||
-                field.bit_width==0 || field.bit_width>u32::from(info.bits) ||
-                field.bit_offset>=8 || field.bit_offset+field.bit_width>64 {
+            if !matches!(info.bits,8|16|32|64) {
                 return Err(invalid("unsupported native bitfield width/position"));
             }
-            let byte_count=u64::from((field.bit_offset+field.bit_width).div_ceil(8));
-            let end=field.byte_offset.checked_add(byte_count)
-                .ok_or_else(||invalid("bitfield byte range overflows"))?;
-            let bit_start=u128::from(field.byte_offset)*8+u128::from(field.bit_offset);
-            let bit_end=bit_start+u128::from(field.bit_width);
-            (end,bit_start,bit_end)
+            if field.bit_width==0 {
+                if !field.name.is_empty() {
+                    return Err(invalid("named zero-width bitfield unsupported"));
+                }
+                let bit_start=u128::from(field.byte_offset)*8+u128::from(field.bit_offset);
+                (field.byte_offset,bit_start,bit_start)
+            } else {
+                // Validate the exact native layout, including volatile
+                // storage-unit representability, before any lvalue is used.
+                let _=checked_bitfield_layout(
+                    il,field,native_alignment,native_size,access)?;
+                let byte_count=u64::from((field.bit_offset+field.bit_width).div_ceil(8));
+                let end=field.byte_offset.checked_add(byte_count)
+                    .ok_or_else(||invalid("bitfield byte range overflows"))?;
+                let bit_start=u128::from(field.byte_offset)*8+u128::from(field.bit_offset);
+                let bit_end=bit_start+u128::from(field.bit_width);
+                (end,bit_start,bit_end)
+            }
         } else {
             if !matches!(field_kind,1|5|6|7|9) {
                 return Err(invalid("unsupported record field kind"));
@@ -1515,13 +1624,8 @@ fn validate_record_fields(
             }
             previous_end_bit=bit_end;
         }
-        if end>native_size {
+        if end>native_size || bit_end>u128::from(native_size)*8 {
             return Err(invalid("record field exceeds native EDG object size"));
-        }
-        if field.name.is_empty() {
-            // Anonymous and zero-width barriers need an explicit wire marker.
-            // Keep them unsupported instead of guessing which layout was used.
-            return Err(invalid("anonymous/unnamed bitfield layout unsupported"));
         }
     }
     Ok(native_size)
@@ -1591,8 +1695,13 @@ fn has_native_bitfield(il:&Il,ty:crate::TypeId,depth:usize)
             }
             7|9=>{
                 let fields=checked_record_fields(il,ty)?;
-                if fields.iter().any(|f|f.bit_width!=0 || f.bit_offset!=0) {
-                    return Ok(true);
+                for field in &fields {
+                    let field_ty=canonical_abi_type(il,field.ty)?;
+                    let field_kind=il.types.iter().find(|t|t.id==field_ty)
+                        .map(|t|semantic(4,t.kind)).unwrap_or(0);
+                    if is_native_bitfield(field,field_kind) {
+                        return Ok(true);
+                    }
                 }
                 work.push(Work::Exit(ty));
                 for field in fields.into_iter().rev() {
@@ -1803,8 +1912,17 @@ fn selected_bitfield(
     let fields=checked_record_fields(il,owner)?;
     let field=fields.into_iter().find(|f|f.symbol==symbol)
         .ok_or_else(||invalid("unknown EDG record field identity"))?;
-    if field.bit_width==0 && field.bit_offset==0 {return Ok(None);}
     let ty=canonical_abi_type(il,field.ty)?;
+    let field_kind=il.types.iter().find(|t|t.id==ty)
+        .map(|t|semantic(4,t.kind))
+        .ok_or_else(||invalid("bitfield field type missing"))?;
+    if !is_native_bitfield(field,field_kind) {return Ok(None);}
+    if field.name.is_empty() {
+        return Err(invalid("anonymous bitfield is not addressable"));
+    }
+    if field.bit_width==0 {
+        return Err(invalid("zero-width bitfield is not addressable"));
+    }
     if ty!=canonical_abi_type(il,expression_type_id(graph,id)?)? {
         return Err(invalid("bitfield expression/field types disagree"));
     }
@@ -1815,12 +1933,14 @@ fn selected_bitfield(
     if total==0 || total>64 || field.bit_width>64 {
         return Err(invalid("native bitfield exceeds supported width"));
     }
-    Ok(Some(BitFieldLayout {
-        shift:field.bit_offset as u8,
-        width:field.bit_width as u8,
-        bytes:total.div_ceil(8) as u8,
-        signed:info.signed,
-    }))
+    let access=scalar_memory_access(il,field.ty)?;
+    if access==MemoryAccess::Atomic {
+        return Err(invalid("atomic bitfield access unsupported"));
+    }
+    let layout=il.type_object_sizes.iter().find(|l|l.owner==owner)
+        .ok_or_else(||invalid("bitfield owner lacks native layout"))?;
+    Ok(Some(checked_bitfield_layout(
+        il,field,layout.alignment,layout.bytes,access)?))
 }
 /// Narrow unsigned bitfields promote to signed int when the value range
 /// fits in int. Using the underlying unsigned C type would give the wrong
@@ -1908,6 +2028,9 @@ fn lower_address(
                     let fields=checked_record_fields(il,owner)?;
                     let field=fields.into_iter().find(|f|f.symbol==symbol)
                         .ok_or_else(||invalid("field does not belong to selected struct"))?;
+                    if field.name.is_empty() {
+                        return Err(invalid("unnamed EDG record field is not selectable"));
+                    }
                     if catalog.access(il,field.ty)?==MemoryAccess::Ordinary {
                         check_plain_storage_type(il,expression_type_id(graph,id)?)?;
                     }
@@ -3759,7 +3882,7 @@ fn emit_expr(
         }
         Expr::LoadBitField(layout,pointer) => {
             let address=emit_expr(pointer,fb,params,vars,globals,stack,local_types,calls)?;
-            super::memory::load_bitfield(fb,address,*layout)
+            super::memory::load_bitfield(fb,address,*layout)?
         }
         Expr::StoreAddress(ty,pointer,value) => {
             let address=emit_expr(pointer,fb,params,vars,globals,stack,local_types,calls)?;
@@ -3774,25 +3897,35 @@ fn emit_expr(
         Expr::StoreBitField(layout,pointer,value) => {
             let address=emit_expr(pointer,fb,params,vars,globals,stack,local_types,calls)?;
             let value=emit_expr(value,fb,params,vars,globals,stack,local_types,calls)?;
-            super::memory::store_bitfield(fb,address,value,*layout)
+            super::memory::store_bitfield(fb,address,value,*layout)?
         }
         Expr::CompoundBitField(layout,compute_ty,op,pointer,rhs) => {
             let address=emit_expr(pointer,fb,params,vars,globals,stack,local_types,calls)?;
-            let before=super::memory::load_bitfield(fb,address,*layout);
+            let (original,before)=super::memory::load_bitfield_with_raw(
+                fb,address,*layout)?;
             let after=emit_expr(rhs,fb,params,vars,globals,stack,local_types,calls)?;
             let before=normalize_c_value(fb,before,*compute_ty);
             let after=if matches!(op,CCompoundOp::Shl|CCompoundOp::Shr) {
                 after
             } else {normalize_c_value(fb,after,*compute_ty)};
             let computed=compound_value(fb,before,after,*compute_ty,*op);
-            super::memory::store_bitfield(fb,address,computed,*layout)
+            if layout.access==MemoryAccess::Ordinary {
+                // Ordinary C bitfield stores reload the occupied span after
+                // RHS evaluation so aliasing side effects are preserved.
+                super::memory::store_bitfield(fb,address,computed,*layout)?
+            } else {
+                super::memory::store_bitfield_with_raw(
+                    fb,address,*layout,original,computed)?
+            }
         }
         Expr::PostBitField(layout,delta,pointer) => {
             let address=emit_expr(pointer,fb,params,vars,globals,stack,local_types,calls)?;
-            let before=super::memory::load_bitfield(fb,address,*layout);
+            let (original,before)=super::memory::load_bitfield_with_raw(
+                fb,address,*layout)?;
             let delta=fb.ins().iconst(types::I64,*delta);
             let next=fb.ins().iadd(before,delta);
-            super::memory::store_bitfield(fb,address,next,*layout);
+            super::memory::store_bitfield_with_raw(
+                fb,address,*layout,original,next)?;
             before
         }
         Expr::CopyBytes(bytes,destination,source) => {
@@ -6278,7 +6411,8 @@ mod audit_compound_narrow_integer_tests {
                     Box::new(Expr::Local(0)),Box::new(Expr::Constant(100)))),
                 Box::new(Expr::Local(1)))),
         ]);
-        let layout=BitFieldLayout{shift:0,width:5,bytes:1,signed:false};
+        let layout=BitFieldLayout{shift:0,width:5,bytes:1,signed:false,
+            access:MemoryAccess::Ordinary,unit_back:0};
         let bitfield=routine("audit_bitfield_div",vec![u8],vec![
             Stmt::Store(0,Expr::Constant(31)),
             Stmt::Eval(Expr::CompoundBitField(
@@ -7049,6 +7183,238 @@ mod audit_implicit_pointer_cast_qualification_tests {
         il.types[1].related=Some(crate::TypeId(2));
         assert!(pointer_type_contains_atomic_qualification(&il,crate::TypeId(3)).is_err(),
             "cyclic typeref chain cannot bypass validation");
+    }
+}
+
+#[cfg(test)]
+mod audit_native_bitfield_layout_tests {
+    use super::*;
+    use crate::graph::{ExpressionId, ExpressionNode, StatementId};
+
+    fn native_kind(semantic_id:u32)->u32 {
+        (0..4096).find(|&kind|semantic(4,kind)==semantic_id)
+            .expect("EDG native type kind")
+    }
+    fn expression_kind(semantic_id:u32)->u32 {
+        (0..4096).find(|&kind|semantic(2,kind)==semantic_id)
+            .expect("EDG native expression kind")
+    }
+    fn expression_operator(semantic_id:u32)->u32 {
+        (0..4096).find(|&kind|semantic(3,kind)==semantic_id)
+            .expect("EDG native expression operator")
+    }
+    fn base_il()->Il {
+        let mut il=Il::default();
+        il.types.extend([
+            crate::TypeDef{id:crate::TypeId(1),kind:native_kind(1),
+                related_role:None,related:None},
+            crate::TypeDef{id:crate::TypeId(2),kind:native_kind(1),
+                related_role:None,related:None},
+            crate::TypeDef{id:crate::TypeId(3),kind:native_kind(7),
+                related_role:None,related:None},
+            crate::TypeDef{id:crate::TypeId(4),kind:native_kind(9),
+                related_role:None,related:None},
+            crate::TypeDef{id:crate::TypeId(5),kind:native_kind(3),
+                related_role:Some(4),related:Some(crate::TypeId(1))},
+            crate::TypeDef{id:crate::TypeId(6),kind:native_kind(3),
+                related_role:Some(4),related:Some(crate::TypeId(1))},
+            crate::TypeDef{id:crate::TypeId(7),kind:native_kind(5),
+                related_role:Some(1),related:Some(crate::TypeId(1))},
+        ]);
+        il.c_integer_types.extend([
+            crate::CIntegerType{id:crate::TypeId(1),bits:32,signed:false,is_bool:false},
+            crate::CIntegerType{id:crate::TypeId(2),bits:32,signed:true,is_bool:false},
+        ]);
+        il.type_details.extend([
+            crate::TypeDetail{owner:crate::TypeId(5),is_reference:false,
+                is_rvalue_reference:false,qualifiers:Some(2)},
+            crate::TypeDetail{owner:crate::TypeId(6),is_reference:false,
+                is_rvalue_reference:false,qualifiers:Some(8)},
+        ]);
+        il
+    }
+    fn record(
+        il:&mut Il,owner:crate::TypeId,bytes:u64,alignment:u64,
+        fields:Vec<crate::RecordField>,
+    ) {
+        il.type_object_sizes.push(crate::TypeObjectSize {owner,bytes,alignment});
+        il.record_fields.extend(fields);
+    }
+    fn field(
+        symbol:u32,position:u32,ty:crate::TypeId,name:&str,
+        byte_offset:u64,bit_offset:u32,bit_width:u32,
+    )->crate::RecordField {
+        crate::RecordField{
+            owner:crate::TypeId(3),position,ty,symbol:crate::SymbolId(symbol),
+            name:name.into(),byte_offset,bit_offset,bit_width,
+        }
+    }
+    fn union_field(
+        symbol:u32,position:u32,ty:crate::TypeId,name:&str,
+        bit_offset:u32,bit_width:u32,
+    )->crate::RecordField {
+        crate::RecordField{
+            owner:crate::TypeId(4),position,ty,symbol:crate::SymbolId(symbol),
+            name:name.into(),byte_offset:0,bit_offset,bit_width,
+        }
+    }
+    fn expression_node(
+        kind:u32,operator:Option<u32>,path:&str,type_id:Option<crate::TypeId>,
+        symbol:Option<crate::SymbolId>,operands:Vec<ExpressionId>,
+    )->ExpressionNode {
+        ExpressionNode {
+            data:crate::Expression {
+                function:"f".into(),statement_path:"0".into(),path:path.into(),
+                parent:None,kind,operator,type_kind:None,reference:None,
+                type_size:None,type_alignment:None,constant_kind:None,
+                constant_integer:None,related_type_role:None,
+                related_type_kind:None,type_id,symbol_id:symbol,
+            },
+            parent:None,operands,statement:StatementId(0),
+        }
+    }
+    fn dot_graph(
+        owner:crate::TypeId,result_ty:crate::TypeId,symbol:crate::SymbolId,
+    )->Graph {
+        let mut graph=Graph::default();
+        graph.expressions.push(expression_node(
+            expression_kind(3),Some(expression_operator(52)),"0",
+            Some(result_ty),None,vec![ExpressionId(1),ExpressionId(2)]));
+        graph.expressions.push(expression_node(
+            expression_kind(2),None,"0.0",Some(owner),None,vec![]));
+        graph.expressions.push(expression_node(
+            expression_kind(5),None,"0.1",None,Some(symbol),vec![]));
+        graph
+    }
+
+    #[test]
+    fn named_unnamed_volatile_and_zero_width_barriers_validate_exactly() {
+        let mut il=base_il();
+        record(&mut il,crate::TypeId(3),8,4,vec![
+            field(1,0,crate::TypeId(1),"a",0,0,3),
+            field(2,1,crate::TypeId(1),"",0,3,5),
+            field(3,2,crate::TypeId(5),"",4,0,0),
+            field(4,3,crate::TypeId(1),"b",4,0,4),
+            field(5,4,crate::TypeId(5),"c",4,4,12),
+        ]);
+        assert_eq!(byte_size(&il,crate::TypeId(3)).unwrap(),8);
+        let fields=checked_record_fields(&il,crate::TypeId(3)).unwrap();
+        assert_eq!(fields.len(),5);
+        let volatile=fields.into_iter().find(|f|f.symbol==crate::SymbolId(5)).unwrap();
+        assert_eq!(checked_bitfield_layout(
+            &il,volatile,4,8,MemoryAccess::Volatile).unwrap(),
+            BitFieldLayout{
+                shift:4,width:12,bytes:4,signed:false,
+                access:MemoryAccess::Volatile,unit_back:0,
+            });
+    }
+
+    #[test]
+    fn malformed_anonymous_and_qualified_bitfield_layouts_fail_closed() {
+        let cases:Vec<(&str,Box<dyn Fn()->Il>)>=vec![
+            ("anonymous/unnamed non-bitfield",Box::new(||{
+                let mut il=base_il();
+                record(&mut il,crate::TypeId(3),8,8,vec![
+                    field(1,0,crate::TypeId(7),"",0,0,0),
+                ]);
+                il
+            })),
+            ("named zero-width",Box::new(||{
+                let mut il=base_il();
+                record(&mut il,crate::TypeId(3),4,4,vec![
+                    field(1,0,crate::TypeId(1),"zero",0,3,0),
+                ]);
+                il
+            })),
+            ("record fields overlap",Box::new(||{
+                let mut il=base_il();
+                record(&mut il,crate::TypeId(3),4,4,vec![
+                    field(1,0,crate::TypeId(1),"a",0,0,3),
+                    field(2,1,crate::TypeId(1),"",0,0,0),
+                ]);
+                il
+            })),
+            ("record field exceeds",Box::new(||{
+                let mut il=base_il();
+                record(&mut il,crate::TypeId(3),4,4,vec![
+                    field(1,0,crate::TypeId(1),"a",0,0,3),
+                    field(2,1,crate::TypeId(1),"",4,1,0),
+                ]);
+                il
+            })),
+            ("volatile bitfield storage unit is not naturally aligned",Box::new(||{
+                let mut il=base_il();
+                record(&mut il,crate::TypeId(3),4,1,vec![
+                    field(1,0,crate::TypeId(5),"v",0,0,3),
+                ]);
+                il
+            })),
+            ("volatile bitfield crosses its storage unit",Box::new(||{
+                let mut il=base_il();
+                record(&mut il,crate::TypeId(3),8,4,vec![
+                    field(1,0,crate::TypeId(5),"v",3,4,8),
+                ]);
+                il
+            })),
+            ("atomic bitfield access unsupported",Box::new(||{
+                let mut il=base_il();
+                record(&mut il,crate::TypeId(3),4,4,vec![
+                    field(1,0,crate::TypeId(6),"a",0,0,3),
+                ]);
+                il
+            })),
+            ("qualified unnamed bitfield unsupported",Box::new(||{
+                let mut il=base_il();
+                record(&mut il,crate::TypeId(3),4,4,vec![
+                    field(1,0,crate::TypeId(5),"",0,0,3),
+                ]);
+                il
+            })),
+        ];
+        for (expected,build) in cases {
+            let il=build();
+            let err=byte_size(&il,crate::TypeId(3))
+                .expect_err("malformed bitfield layout must fail closed");
+            assert!(matches!(err,CodegenError::InvalidFunction(msg)
+                if msg.contains(expected)),
+                "expected diagnostic containing {expected:?}");
+        }
+    }
+
+    #[test]
+    fn selected_bitfield_uses_exact_span_or_volatile_storage_unit() {
+        let mut il=base_il();
+        record(&mut il,crate::TypeId(3),4,4,vec![
+            field(10,0,crate::TypeId(1),"a",0,0,5),
+            field(11,1,crate::TypeId(5),"b",2,4,12),
+        ]);
+        let ordinary=dot_graph(
+            crate::TypeId(3),crate::TypeId(1),crate::SymbolId(10));
+        assert_eq!(selected_bitfield(&ordinary,ExpressionId(0),&il).unwrap(),
+            Some(BitFieldLayout{
+                shift:0,width:5,bytes:1,signed:false,
+                access:MemoryAccess::Ordinary,unit_back:0,
+            }));
+        let volatile=dot_graph(
+            crate::TypeId(3),crate::TypeId(1),crate::SymbolId(11));
+        assert_eq!(selected_bitfield(&volatile,ExpressionId(0),&il).unwrap(),
+            Some(BitFieldLayout{
+                shift:20,width:12,bytes:4,signed:false,
+                access:MemoryAccess::Volatile,unit_back:2,
+            }));
+
+        let mut anonymous_il=base_il();
+        anonymous_il.type_object_sizes.push(crate::TypeObjectSize{
+            owner:crate::TypeId(4),bytes:4,alignment:4,
+        });
+        anonymous_il.record_fields.push(union_field(
+            20,0,crate::TypeId(1),"",0,3));
+        let anonymous=dot_graph(
+            crate::TypeId(4),crate::TypeId(1),crate::SymbolId(20));
+        let err=selected_bitfield(&anonymous,ExpressionId(0),&anonymous_il)
+            .expect_err("anonymous bitfield must not be addressable");
+        assert!(matches!(err,CodegenError::InvalidFunction(msg)
+            if msg.contains("anonymous bitfield is not addressable")));
     }
 }
 

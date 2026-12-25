@@ -126,13 +126,53 @@ pub(super) fn store_integer(
     value
 }
 
-/// Read exactly the native occupied byte span, not an assumed full C int
-/// storage unit. This permits unaligned and cross-byte bitfields while
-/// preserving adjacent C fields and avoiding overreads at object boundaries.
-fn load_bitfield_bytes(
+fn checked_bitfield_layout(layout:BitFieldLayout)->Result<(),CodegenError> {
+    let span_bits=u32::from(layout.bytes)*8;
+    if layout.width==0 || layout.width>64 ||
+        layout.bytes==0 || layout.bytes>8 ||
+        layout.shift>=64 ||
+        u32::from(layout.shift)+u32::from(layout.width)>64 ||
+        u32::from(layout.shift)+u32::from(layout.width)>span_bits ||
+        u32::from(layout.unit_back)>=u32::from(layout.bytes) {
+        return Err(CodegenError::InvalidFunction(
+            "invalid native bitfield access layout".into()));
+    }
+    Ok(())
+}
+/// Ordinary accesses read exactly the native occupied byte span, not an
+/// assumed full C int storage unit. Volatile accesses require the naturally
+/// aligned declared storage unit and use an effectful atomic load/store.
+fn bitfield_base(
+    fb:&mut FunctionBuilder<'_>, address:cranelift_codegen::ir::Value,
+    layout:BitFieldLayout,
+)->cranelift_codegen::ir::Value {
+    if layout.unit_back==0 {address} else {
+        fb.ins().iadd_imm(address,-i64::from(layout.unit_back))
+    }
+}
+fn load_bitfield_raw(
     fb:&mut FunctionBuilder<'_>,
     address:cranelift_codegen::ir::Value, layout:BitFieldLayout,
-)->cranelift_codegen::ir::Value {
+)->Result<cranelift_codegen::ir::Value,CodegenError> {
+    if layout.access==MemoryAccess::Atomic {
+        return Err(CodegenError::InvalidFunction(
+            "atomic bitfield access unsupported".into()));
+    }
+    if layout.access==MemoryAccess::Volatile {
+        if !matches!(layout.bytes,1|2|4|8) {
+            return Err(CodegenError::InvalidFunction(
+                "volatile bitfield requires 1/2/4/8-byte storage unit".into()));
+        }
+        let raw=match layout.bytes {
+            1=>fb.ins().atomic_load(types::I8,MemFlags::new(),address),
+            2=>fb.ins().atomic_load(types::I16,MemFlags::new(),address),
+            4=>fb.ins().atomic_load(types::I32,MemFlags::new(),address),
+            _=>fb.ins().atomic_load(types::I64,MemFlags::new(),address),
+        };
+        return Ok(if layout.bytes==8 {raw} else {
+            fb.ins().uextend(types::I64,raw)
+        });
+    }
     let mut combined=fb.ins().iconst(types::I64,0);
     for i in 0..layout.bytes {
         let ptr=if i==0 {address} else {fb.ins().iadd_imm(address,i64::from(i))};
@@ -144,7 +184,7 @@ fn load_bitfield_bytes(
         };
         combined=fb.ins().bor(combined,shifted);
     }
-    combined
+    Ok(combined)
 }
 fn normalized_bitfield_value(
     fb:&mut FunctionBuilder<'_>, bits:cranelift_codegen::ir::Value,
@@ -159,25 +199,71 @@ fn normalized_bitfield_value(
     let high=fb.ins().ishl(masked,shift);
     fb.ins().sshr(high,shift)
 }
+fn store_bitfield_raw(
+    fb:&mut FunctionBuilder<'_>,
+    address:cranelift_codegen::ir::Value, layout:BitFieldLayout,
+    raw:cranelift_codegen::ir::Value,
+)->Result<(),CodegenError> {
+    match layout.access {
+        MemoryAccess::Ordinary => {
+            for i in 0..layout.bytes {
+                let ptr=if i==0 {address} else {fb.ins().iadd_imm(address,i64::from(i))};
+                let shifted=if i==0 {raw} else {
+                    let amount=fb.ins().iconst(types::I64,i64::from(i)*8);
+                    fb.ins().ushr(raw,amount)
+                };
+                let byte=fb.ins().ireduce(types::I8,shifted);
+                fb.ins().store(MemFlags::new(),byte,ptr,0);
+            }
+            Ok(())
+        }
+        MemoryAccess::Volatile => {
+            let narrow=match layout.bytes {
+                1=>fb.ins().ireduce(types::I8,raw),
+                2=>fb.ins().ireduce(types::I16,raw),
+                4=>fb.ins().ireduce(types::I32,raw),
+                8=>raw,
+                _=>return Err(CodegenError::InvalidFunction(
+                    "volatile bitfield requires 1/2/4/8-byte storage unit".into())),
+            };
+            fb.ins().atomic_store(MemFlags::new(),narrow,address);
+            Ok(())
+        }
+        MemoryAccess::Atomic => Err(CodegenError::InvalidFunction(
+            "atomic bitfield access unsupported".into())),
+    }
+}
+/// Load the unshifted access span and the normalized field value. The raw
+/// span lets a compound update perform exactly one read-modify-write cycle.
+pub(super) fn load_bitfield_with_raw(
+    fb:&mut FunctionBuilder<'_>,
+    address:cranelift_codegen::ir::Value, layout:BitFieldLayout,
+)->Result<(cranelift_codegen::ir::Value,cranelift_codegen::ir::Value),CodegenError> {
+    checked_bitfield_layout(layout)?;
+    let base=bitfield_base(fb,address,layout);
+    let raw=load_bitfield_raw(fb,base,layout)?;
+    let shifted=if layout.shift==0 {raw} else {
+        let amount=fb.ins().iconst(types::I64,i64::from(layout.shift));
+        fb.ins().ushr(raw,amount)
+    };
+    let value=normalized_bitfield_value(fb,shifted,layout);
+    Ok((raw,value))
+}
 pub(super) fn load_bitfield(
     fb:&mut FunctionBuilder<'_>,
     address:cranelift_codegen::ir::Value, layout:BitFieldLayout,
-)->cranelift_codegen::ir::Value {
-    let combined=load_bitfield_bytes(fb,address,layout);
-    let shifted=if layout.shift==0 {combined} else {
-        let amount=fb.ins().iconst(types::I64,i64::from(layout.shift));
-        fb.ins().ushr(combined,amount)
-    };
-    normalized_bitfield_value(fb,shifted,layout)
+)->Result<cranelift_codegen::ir::Value,CodegenError> {
+    load_bitfield_with_raw(fb,address,layout).map(|(_,value)|value)
 }
-pub(super) fn store_bitfield(
+/// Store a field into a previously loaded access span. Untouched bits of the
+/// span are preserved and volatile access uses one atomic store.
+pub(super) fn store_bitfield_with_raw(
     fb:&mut FunctionBuilder<'_>,
-    address:cranelift_codegen::ir::Value,
-    input:cranelift_codegen::ir::Value, layout:BitFieldLayout,
-)->cranelift_codegen::ir::Value {
-    // A C bitfield store is a read-modify-write of its occupied bytes.
-    // Preserve all untouched bit positions. No volatile/atomic semantics.
-    let original=load_bitfield_bytes(fb,address,layout);
+    address:cranelift_codegen::ir::Value, layout:BitFieldLayout,
+    original:cranelift_codegen::ir::Value,
+    input:cranelift_codegen::ir::Value,
+)->Result<cranelift_codegen::ir::Value,CodegenError> {
+    checked_bitfield_layout(layout)?;
     let mask=if layout.width==64 {u64::MAX}
         else {(1u64<<layout.width)-1};
     let mask_value=fb.ins().iconst(types::I64,mask as i64);
@@ -190,16 +276,17 @@ pub(super) fn store_bitfield(
     let clear_value=fb.ins().iconst(types::I64,clear_mask as i64);
     let retained=fb.ins().band(original,clear_value);
     let combined=fb.ins().bor(retained,shifted);
-    for i in 0..layout.bytes {
-        let ptr=if i==0 {address} else {fb.ins().iadd_imm(address,i64::from(i))};
-        let shifted=if i==0 {combined} else {
-            let amount=fb.ins().iconst(types::I64,i64::from(i)*8);
-            fb.ins().ushr(combined,amount)
-        };
-        let byte=fb.ins().ireduce(types::I8,shifted);
-        fb.ins().store(MemFlags::new(),byte,ptr,0);
-    }
-    normalized_bitfield_value(fb,narrowed,layout)
+    let base=bitfield_base(fb,address,layout);
+    store_bitfield_raw(fb,base,layout,combined)?;
+    Ok(normalized_bitfield_value(fb,narrowed,layout))
+}
+pub(super) fn store_bitfield(
+    fb:&mut FunctionBuilder<'_>,
+    address:cranelift_codegen::ir::Value,
+    input:cranelift_codegen::ir::Value, layout:BitFieldLayout,
+)->Result<cranelift_codegen::ir::Value,CodegenError> {
+    let (original,_)=load_bitfield_with_raw(fb,address,layout)?;
+    store_bitfield_with_raw(fb,address,layout,original,input)
 }
 
 /// Emit an ELF object exporting `m4_increment`. The function increments an
