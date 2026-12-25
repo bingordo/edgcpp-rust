@@ -127,6 +127,7 @@ struct LoweringCatalog<'a> {
     parameter_accesses:std::cell::RefCell<HashMap<crate::SymbolId,MemoryAccess>>,
     global_types:std::cell::RefCell<HashMap<crate::SymbolId,Option<CAbiInt>>>,
     global_scalars:std::cell::RefCell<HashMap<crate::SymbolId,CAbiInt>>,
+    record_sizes:std::cell::RefCell<HashMap<crate::TypeId,Option<u32>>>,
     parameter_symbols:HashSet<crate::SymbolId>,
 }
 impl<'a> LoweringCatalog<'a> {
@@ -134,6 +135,7 @@ impl<'a> LoweringCatalog<'a> {
         Self {calls,integer_types:Default::default(),canonical_types:Default::default(),
             accesses:Default::default(),parameter_accesses:Default::default(),
             global_types:Default::default(),global_scalars:Default::default(),
+            record_sizes:Default::default(),
             parameter_symbols:il.function_parameters.iter().map(|p|p.symbol).collect()}
     }
     fn integer_expression(&self,il:&Il,graph:&Graph,id:ExpressionId)->Result<CAbiInt,CodegenError> {
@@ -156,6 +158,26 @@ impl<'a> LoweringCatalog<'a> {
     }
     fn global_scalar(&self,il:&Il,symbol:crate::SymbolId)->Result<CAbiInt,CodegenError> {
         cached_cfg_value(&self.global_scalars,symbol,||scalar_global(il,symbol).map(|(_,ty)|ty))
+    }
+    /// Native complete-object width of a C struct/union value. Only successful
+    /// layout/copy validation is cached; malformed types remain errors.
+    fn record_size(&self,il:&Il,ty:crate::TypeId)->Result<Option<u32>,CodegenError> {
+        let canonical=self.canonical(il,ty)?;
+        let def=il.types.iter().find(|t|t.id==canonical)
+            .ok_or_else(||invalid("missing aggregate value type"))?;
+        if !matches!(semantic(4,def.kind),7|9) {
+            self.record_sizes.borrow_mut().insert(canonical,None);
+            return Ok(None);
+        }
+        // Check the original wrapper chain on every use; a cached canonical
+        // struct must not hide a volatile/atomic/const or reference alias.
+        check_plain_storage_type(il,ty)?;
+        if let Some(value)=self.record_sizes.borrow().get(&canonical).copied() {
+            return Ok(value);
+        }
+        let value=Some(checked_aggregate_copy_size(il,canonical)?);
+        self.record_sizes.borrow_mut().insert(canonical,value);
+        Ok(value)
     }
 }
 impl std::ops::Deref for LoweringCatalog<'_> {
@@ -366,7 +388,8 @@ fn lower(
                             Ok(vec![Stmt::Return(returned)])
                         }
                     } else {
-                        let address=lower_address(graph,id,params,locals,il, catalog)?;
+                        let (_,address)=lower_aggregate_value(
+                            graph,id,params,locals,il, catalog)?;
                         if size>8 {
                             Ok(vec![Stmt::ReturnAggregate(size,address)])
                         } else {
@@ -458,11 +481,41 @@ fn lower(
                     }
                     return Ok(vec![Stmt::InitializeAggregate(index,image.bytes.clone())]);
                 }
+                let init_kind=semantic(5,init.kind);
+                if matches!(init_kind,2|6) {
+                    let target_bytes=byte_size(il,local_ty)?;
+                    let target_bytes_u32=u32::try_from(target_bytes)
+                        .map_err(|_|invalid("aggregate initializer size is not representable"))?;
+                    if let Some((image,relocations))=structured_constant_initializer(
+                        il,graph,function,path,local_ty,target_bytes_u32 as usize)? {
+                        return emit_structured_aggregate_initializer(
+                            index,image,&relocations,params,locals,il,catalog);
+                    }
+                }
+                if matches!(init_kind,3|4) {
+                    if !matches!(local_kind,7|9) {
+                        return Err(invalid("aggregate expression initializer needs a struct/union target"));
+                    }
+                    let initializer=node.expression.ok_or_else(||
+                        invalid("aggregate expression initializer has no expression"))?;
+                    if catalog.canonical(il,expression_type_id(graph,initializer)?)?!=local_ty {
+                        return Err(invalid("aggregate initializer expression type mismatch"));
+                    }
+                    let (bytes,source)=lower_aggregate_value(
+                        graph,initializer,params,locals,il,catalog)?;
+                    let expected=u32::try_from(byte_size(il,local_ty)?)
+                        .map_err(|_|invalid("aggregate initializer size is not representable"))?;
+                    if bytes!=expected {
+                        return Err(invalid("aggregate initializer expression size mismatch"));
+                    }
+                    return Ok(vec![Stmt::Eval(Expr::CopyBytes(bytes,
+                        Box::new(Expr::AddressLocal(index)),Box::new(source)))]);
+                }
                 // The scalar initialization path must never write just one
                 // word into a larger array/struct. Only the exact native
                 // full-object zero-init kind is safe without an initializer
                 // tree. Partial/braced constant aggregates remain rejected.
-                if semantic(5,init.kind)!=1 || node.expression.is_some() {
+                if init_kind!=1 || node.expression.is_some() {
                     return Err(invalid(format!("{function}:{path}: aggregate initializer requires structured lowering (native kind={}, braced={}, image_present={})", init.kind, init.braced, !matching.is_empty())));
                 }
                 let bytes=byte_size(il,local_ty)?;
@@ -666,6 +719,12 @@ fn check_expr(e: &Expr, vars: &mut HashSet<usize>, params: usize) -> Result<(), 
         Expr::LoadBitField(_,a) |
         Expr::PackAggregate(_,a) =>
             check_expr(a,vars,params),
+        Expr::MaterializeAggregate(bytes,a) => {
+            if !(1..=8).contains(bytes) {
+                return Err(invalid("invalid packed aggregate materialization width"));
+            }
+            check_expr(a,vars,params)
+        },
         Expr::StoreAddress(_,a,b) | Expr::StoreQualified(_,_,a,b) |
         Expr::CompoundQualified(_,_,_,_,a,b) |
         Expr::StoreBitField(_,a,b) |
@@ -1944,6 +2003,623 @@ fn bitfield_promoted_type(layout:BitFieldLayout,base:CAbiInt)->CAbiInt {
         CAbiInt {bits:32,signed:true,is_bool:false}
     } else {promoted_integer_type(base)}
 }
+/// True for C struct/union expressions that designate storage rather than
+/// producing a new rvalue object. Parentheses preserve lvalue-ness; casts
+/// and other aggregate-valued operators are handled as values.
+fn record_lvalue_expression(graph:&Graph,id:ExpressionId)->bool {
+    let Some(node)=graph.expression(id) else {return false;};
+    match semantic(2,node.data.kind) {
+        2=>true,
+        3=>{
+            let op=node.data.operator.map(|op|semantic(3,op)).unwrap_or(0);
+            match op {
+                11 if node.operands.len()==1 =>
+                    record_lvalue_expression(graph,node.operands[0]),
+                44|45|52|53=>true,
+                _=>false,
+            }
+        }
+        _=>false,
+    }
+}
+/// Lower an aggregate-valued expression to the address of an object holding
+/// its exact value. Struct/union assignment copies the complete representation
+/// (including padding) with overlap-safe semantics and yields the assigned
+/// object's address. Conditional arms are evaluated lazily; comma operands are
+/// evaluated left-to-right. Small packed aggregate call results are unpacked
+/// into exact-size temporary storage so they remain addressable C values.
+fn lower_aggregate_value(
+    graph:&Graph,id:ExpressionId,params:&SymbolSlots<crate::SymbolId>,
+    locals:&SymbolSlots<&crate::LocalVariable>,il:&Il,catalog:&LoweringCatalog<'_>,
+) -> Result<(u32,Expr),CodegenError> {
+    let node=graph.expression(id).ok_or_else(||invalid("missing aggregate value"))?;
+    let ty=expression_type_id(graph,id)?;
+    let bytes=catalog.record_size(il,ty)?.ok_or_else(||
+        invalid("aggregate value expression has non-struct/union type"))?;
+    let canonical=catalog.canonical(il,ty)?;
+    let value=match semantic(2,node.data.kind) {
+        2=>lower_address(graph,id,params,locals,il,catalog)?,
+        3=>{
+            let op=node.data.operator.map(|op|semantic(3,op)).unwrap_or(0);
+            match op {
+                11|16|57 if node.operands.len()==1 => {
+                    let operand=node.operands[0];
+                    let operand_ty=catalog.canonical(il,
+                        expression_type_id(graph,operand)?)?;
+                    if operand_ty!=canonical {
+                        return Err(invalid("aggregate conversion changes record type"));
+                    }
+                    return lower_aggregate_value(graph,operand,params,locals,il,catalog);
+                }
+                18 if node.operands.len()==2 => {
+                    let left=node.operands[0];
+                    let right=node.operands[1];
+                    for &operand in &[left,right] {
+                        if catalog.canonical(il,expression_type_id(graph,operand)?)?!=canonical {
+                            return Err(invalid("aggregate assignment operands have different types"));
+                        }
+                    }
+                    let dst=lower_address(graph,left,params,locals,il,catalog)?;
+                    let (src_bytes,src)=lower_aggregate_value(
+                        graph,right,params,locals,il,catalog)?;
+                    if src_bytes!=bytes {
+                        return Err(invalid("aggregate assignment source size mismatch"));
+                    }
+                    Expr::CopyBytes(bytes,Box::new(dst),Box::new(src))
+                }
+                25 if node.operands.len()==3 => {
+                    for &arm in &node.operands[1..] {
+                        if catalog.canonical(il,expression_type_id(graph,arm)?)?!=canonical {
+                            return Err(invalid("aggregate conditional arms have different types"));
+                        }
+                    }
+                    let condition=lower_c_expression(
+                        graph,node.operands[0],params,locals,il,catalog)?;
+                    let (_,yes)=lower_aggregate_value(
+                        graph,node.operands[1],params,locals,il,catalog)?;
+                    let (_,no)=lower_aggregate_value(
+                        graph,node.operands[2],params,locals,il,catalog)?;
+                    Expr::Conditional(Box::new(condition),Box::new(yes),Box::new(no))
+                }
+                26 if node.operands.len()==2 => {
+                    let left=node.operands[0];
+                    let right=node.operands[1];
+                    if catalog.canonical(il,expression_type_id(graph,right)?)?!=canonical {
+                        return Err(invalid("aggregate comma result type mismatch"));
+                    }
+                    let left_expr=if catalog.record_size(il,
+                        expression_type_id(graph,left)?)?.is_some() {
+                        lower_aggregate_value(graph,left,params,locals,il,catalog)?.1
+                    } else {
+                        lower_c_expression(graph,left,params,locals,il,catalog)?
+                    };
+                    let (_,right_expr)=lower_aggregate_value(
+                        graph,right,params,locals,il,catalog)?;
+                    Expr::Sequence(Box::new(left_expr),Box::new(right_expr))
+                }
+                44|45|52|53 => {
+                    lower_address(graph,id,params,locals,il,catalog)?
+                }
+                54 => {
+                    let aggregate=target::ABI.classify_aggregate(il,ty)?;
+                    if aggregate.map(u32::from)!=Some(bytes) {
+                        return Err(invalid("aggregate call result ABI type/size mismatch"));
+                    }
+                    let call=lower_c_expression(graph,id,params,locals,il,catalog)?;
+                    if bytes>8 {
+                        call
+                    } else {
+                        let width=u8::try_from(bytes)
+                            .map_err(|_|invalid("packed aggregate width overflow"))?;
+                        Expr::MaterializeAggregate(width,Box::new(call))
+                    }
+                }
+                _=>return Err(invalid(format!(
+                    "unsupported aggregate value operator {op} at {}:{}:{}",
+                    node.data.function,node.data.statement_path,node.data.path))),
+            }
+        }
+        _=>return Err(invalid(format!(
+            "unsupported aggregate value expression kind {} at {}:{}:{}",
+            node.data.kind,node.data.function,node.data.statement_path,node.data.path))),
+    };
+    Ok((bytes,value))
+}
+#[derive(Clone)]
+struct NativeAggregateInitReloc {
+    offset:usize,
+    target:crate::SymbolId,
+    addend:i64,
+    routine:bool,
+}
+struct NativeConstantWalk<'a> {
+    il:&'a Il,
+    function:&'a str,
+    statement:&'a str,
+    nodes:HashMap<&'a str,&'a crate::NativeCtorConstantNode>,
+    addresses:&'a [crate::ConstantAddress],
+    routines:&'a [crate::ConstantRoutineAddress],
+    bytes:Vec<u8>,
+    relocations:Vec<NativeAggregateInitReloc>,
+}
+struct ResolvedNativeValue<'a> {
+    node:&'a crate::NativeCtorConstantNode,
+    ty:crate::TypeId,
+    offset:usize,
+    next:usize,
+}
+fn native_payload_bits(payload:Option<crate::NativeCtorConstantPayload>)->Option<u64> {
+    match payload? {
+        crate::NativeCtorConstantPayload::Unsigned(v)=>Some(v),
+        crate::NativeCtorConstantPayload::Signed(v)=>Some(v as u64),
+    }
+}
+fn native_payload_unsigned(payload:Option<crate::NativeCtorConstantPayload>)->Option<u64> {
+    match payload? {
+        crate::NativeCtorConstantPayload::Unsigned(v)=>Some(v),
+        crate::NativeCtorConstantPayload::Signed(v)=>u64::try_from(v).ok(),
+    }
+}
+impl<'a> NativeConstantWalk<'a> {
+    fn canonical_kind(&self,ty:crate::TypeId)->Result<(crate::TypeId,u32),CodegenError> {
+        let canonical=canonical_abi_type(self.il,ty)?;
+        let kind=self.il.types.iter().find(|t|t.id==canonical)
+            .map(|t|semantic(4,t.kind))
+            .ok_or_else(||invalid("missing native constant subobject type"))?;
+        Ok((canonical,kind))
+    }
+    fn children(&self,node:&'a crate::NativeCtorConstantNode)
+        ->Result<Vec<&'a crate::NativeCtorConstantNode>,CodegenError> {
+        let mut children=Vec::new();
+        for i in 0..node.child_count {
+            let path=format!("{}.{}",node.path,i);
+            children.push(*self.nodes.get(path.as_str())
+                .ok_or_else(||invalid("incomplete native constant aggregate tree"))?);
+        }
+        Ok(children)
+    }
+    fn array_layout(&self,canonical:crate::TypeId)
+        ->Result<(crate::TypeId,u64,u64),CodegenError> {
+        let (_,kind)=self.canonical_kind(canonical)?;
+        if kind!=6 {return Err(invalid("native constant array designator on non-array"));}
+        let element=checked_native_pointer_element(self.il,canonical)?;
+        let count=self.il.array_bounds.iter().find(|b|b.array==canonical)
+            .ok_or_else(||invalid("native constant array lacks bound"))?.elements;
+        let stride=byte_size(self.il,element)?;
+        Ok((element,u64::from(count),stride))
+    }
+    fn field_of(&self,canonical:crate::TypeId,symbol:crate::SymbolId)
+        ->Result<(usize,&'a crate::RecordField),CodegenError> {
+        let (_,kind)=self.canonical_kind(canonical)?;
+        if !matches!(kind,7|9) {
+            return Err(invalid("native constant field designator on non-record"));
+        }
+        let fields=checked_record_fields(self.il,canonical)?;
+        for (index,field) in fields.iter().enumerate() {
+            if field.symbol==symbol {return Ok((index,*field));}
+        }
+        Err(invalid("native constant designator names unknown field"))
+    }
+    fn write_bytes(&mut self,offset:usize,bits:u64,width:usize)
+        ->Result<(),CodegenError> {
+        let end=offset.checked_add(width)
+            .ok_or_else(||invalid("native constant leaf offset overflow"))?;
+        if width==0 || end>self.bytes.len() {
+            return Err(invalid("native constant leaf exceeds object bounds"));
+        }
+        for i in 0..width {
+            self.bytes[offset+i]=(bits>>(8*i)) as u8;
+        }
+        Ok(())
+    }
+    fn resolve_designators(&self,children:&[&'a crate::NativeCtorConstantNode],
+        mut next:usize,mut ty:crate::TypeId,mut offset:usize)
+        ->Result<ResolvedNativeValue<'a>,CodegenError> {
+        while let Some(node)=children.get(next).copied() {
+            if node.family!=3 {break;}
+            if node.flags&!3!=0 || node.flags&1!=0 {
+                return Err(invalid("unsupported native constant designator"));
+            }
+            let value=native_payload_unsigned(node.payload)
+                .ok_or_else(||invalid("native constant designator lacks target"))?;
+            if node.flags&2!=0 {
+                let symbol=crate::SymbolId(u32::try_from(value)
+                    .map_err(|_|invalid("native field designator id overflow"))?);
+                let (canonical,_)=self.canonical_kind(ty)?;
+                let (_,field)=self.field_of(canonical,symbol)?;
+                if field.bit_width!=0 || field.bit_offset!=0 {
+                    return Err(invalid("structured bitfield aggregate initializer unsupported"));
+                }
+                let field_offset=usize::try_from(field.byte_offset)
+                    .map_err(|_|invalid("native field designator offset overflow"))?;
+                offset=offset.checked_add(field_offset)
+                    .ok_or_else(||invalid("native field designator offset overflow"))?;
+                ty=field.ty;
+            } else {
+                let (canonical,kind)=self.canonical_kind(ty)?;
+                if kind!=6 {return Err(invalid("native array designator on non-array"));}
+                let (element,count,stride)=self.array_layout(canonical)?;
+                if value>=count {return Err(invalid("native array designator out of bounds"));}
+                let delta=value.checked_mul(stride)
+                    .ok_or_else(||invalid("native array designator offset overflow"))?;
+                let delta=usize::try_from(delta)
+                    .map_err(|_|invalid("native array designator offset overflow"))?;
+                offset=offset.checked_add(delta)
+                    .ok_or_else(||invalid("native array designator offset overflow"))?;
+                ty=element;
+            }
+            next=next.checked_add(1)
+                .ok_or_else(||invalid("native designator chain overflow"))?;
+        }
+        let node=children.get(next).copied()
+            .ok_or_else(||invalid("native designator lacks value"))?;
+        let next=next.checked_add(1)
+            .ok_or_else(||invalid("native initializer index overflow"))?;
+        Ok(ResolvedNativeValue{node,ty,offset,next})
+    }
+    fn apply_value(&mut self,node:&'a crate::NativeCtorConstantNode,
+        ty:crate::TypeId,offset:usize)->Result<(),CodegenError> {
+        match node.family {
+            0=>self.apply_address_leaf(node,ty,offset),
+            1=>self.apply_aggregate(node,ty,offset),
+            2=>self.apply_repeat(node,ty,offset),
+            3=>Err(invalid("unconsumed native constant designator")),
+            4=>self.apply_integer_leaf(node,ty,offset),
+            5=>Err(invalid("dynamic leaf in native constant aggregate tree unsupported")),
+            _=>Err(invalid("unsupported native constant leaf family")),
+        }
+    }
+    fn apply_address_leaf(&mut self,node:&'a crate::NativeCtorConstantNode,
+        ty:crate::TypeId,offset:usize)->Result<(),CodegenError> {
+        let (canonical,kind)=self.canonical_kind(ty)?;
+        let valid_target=if kind==5 {
+            byte_size(self.il,canonical)?==8
+        } else if kind==1 {
+            self.il.c_integer_types.iter().find(|i|i.id==canonical)
+                .is_some_and(|i|i.bits==64) && byte_size(self.il,canonical)?==8
+        } else {false};
+        if !valid_target {
+            return Err(invalid("native address leaf target must be 8-byte pointer/integer"));
+        }
+        let path=format!("aggregate:{}",node.path);
+        let key=|function:&str,statement:&str,address_path:&str|
+            function==self.function && statement==self.statement &&
+            address_path==path.as_str();
+        let relocation=if let Some(address)=self.addresses.iter()
+            .find(|a|key(&a.function,&a.statement_path,&a.path)) {
+            NativeAggregateInitReloc {offset,target:address.symbol,
+                addend:address.byte_offset,routine:false}
+        } else if let Some(routine)=self.routines.iter()
+            .find(|a|key(&a.function,&a.statement_path,&a.path)) {
+            NativeAggregateInitReloc {offset,target:routine.symbol,
+                addend:0,routine:true}
+        } else {
+            return Err(invalid("native aggregate address leaf lacks source identity"));
+        };
+        let end=offset.checked_add(8)
+            .ok_or_else(||invalid("native address leaf offset overflow"))?;
+        if end>self.bytes.len() {
+            return Err(invalid("native address leaf exceeds object bounds"));
+        }
+        if self.relocations.iter().any(|r| {
+            let r_end=r.offset.saturating_add(8);
+            offset<r_end && r.offset<end
+        }) {
+            return Err(invalid("overlapping native aggregate address relocations"));
+        }
+        if self.bytes[offset..end].iter().any(|&b|b!=0) {
+            return Err(invalid("native address leaf overwrites nonzero object bytes"));
+        }
+        self.relocations.push(relocation);
+        Ok(())
+    }
+    fn apply_bitfield_leaf(&mut self,node:&'a crate::NativeCtorConstantNode,
+        field:&crate::RecordField,ty:crate::TypeId,base:usize)
+        ->Result<(),CodegenError> {
+        let canonical=self.canonical_kind(ty)?.0;
+        let info=self.il.c_integer_types.iter().find(|i|i.id==canonical)
+            .ok_or_else(||invalid("native bitfield leaf lacks integer type"))?;
+        if !matches!(info.bits,8|16|32|64) {
+            return Err(invalid("unsupported native bitfield integer width"));
+        }
+        if let Some(source)=node.ty {
+            if self.canonical_kind(source)?.0!=canonical {
+                return Err(invalid("native bitfield leaf disagrees with field type"));
+            }
+        }
+        if node.family!=4 || node.child_count!=0 {
+            return Err(invalid("native bitfield leaf is not a constant integer"));
+        }
+        let bits=native_payload_bits(node.payload)
+            .ok_or_else(||invalid("native bitfield leaf lacks payload"))?;
+        let width=usize::try_from(field.bit_width)
+            .map_err(|_|invalid("native bitfield width overflow"))?;
+        let remainder=usize::try_from(field.bit_offset)
+            .map_err(|_|invalid("native bitfield offset overflow"))?;
+        if width==0 || width>64 || remainder>=8 {
+            return Err(invalid("unsupported native bitfield width/offset"));
+        }
+        let byte_offset=base.checked_add(usize::try_from(field.byte_offset)
+            .map_err(|_|invalid("native bitfield byte offset overflow"))?)
+            .ok_or_else(||invalid("native bitfield byte offset overflow"))?;
+        let count=(remainder.checked_add(width)
+            .ok_or_else(||invalid("native bitfield extent overflow"))?+7)/8;
+        let end=byte_offset.checked_add(count)
+            .ok_or_else(||invalid("native bitfield extent overflow"))?;
+        if end>self.bytes.len() {
+            return Err(invalid("native bitfield exceeds object bounds"));
+        }
+        for i in 0..width {
+            let bit=remainder+i;
+            let index=byte_offset+bit/8;
+            let mask=1u8<<(bit%8);
+            if (bits>>i)&1!=0 {self.bytes[index]|=mask;}
+            else {self.bytes[index]&=!mask;}
+        }
+        Ok(())
+    }
+    fn apply_integer_leaf(&mut self,node:&'a crate::NativeCtorConstantNode,
+        ty:crate::TypeId,offset:usize)->Result<(),CodegenError> {
+        let (canonical,kind)=self.canonical_kind(ty)?;
+        if let Some(source)=node.ty {
+            if self.canonical_kind(source)?.0!=canonical {
+                return Err(invalid("native constant integer leaf disagrees with subobject type"));
+            }
+        }
+        let bits=native_payload_bits(node.payload)
+            .ok_or_else(||invalid("native constant integer leaf lacks payload"))?;
+        if kind==1 {
+            let info=self.il.c_integer_types.iter().find(|i|i.id==canonical)
+                .ok_or_else(||invalid("native constant integer leaf lacks C integer type"))?;
+            if !matches!(info.bits,8|16|32|64) {
+                return Err(invalid("unsupported native constant integer width"));
+            }
+            let width=usize::from(info.bits/8);
+            let mask=if info.bits==64 {u64::MAX} else {(1u64<<info.bits)-1};
+            self.write_bytes(offset,bits&mask,width)
+        } else if kind==5 {
+            if bits!=0 {return Err(invalid("nonzero integer pointer constant leaf unsupported"));}
+            self.write_bytes(offset,0,8)
+        } else {
+            Err(invalid("native constant integer leaf targets unsupported type"))
+        }
+    }
+    fn apply_repeat(&mut self,node:&'a crate::NativeCtorConstantNode,
+        ty:crate::TypeId,offset:usize)->Result<(),CodegenError> {
+        if node.child_count!=1 || node.flags!=0 {
+            return Err(invalid("unsupported native constant repetition shape"));
+        }
+        let (canonical,kind)=self.canonical_kind(ty)?;
+        if kind!=6 {return Err(invalid("native constant repetition on non-array"));}
+        let count=native_payload_unsigned(node.payload)
+            .ok_or_else(||invalid("native constant repetition lacks count"))?;
+        let (element,array_count,stride)=self.array_layout(canonical)?;
+        if count==0 || count>array_count {
+            return Err(invalid("native constant repetition exceeds array bound"));
+        }
+        let child_path=format!("{}.0",node.path);
+        let child=*self.nodes.get(child_path.as_str())
+            .ok_or_else(||invalid("native constant repetition lacks value"))?;
+        for index in 0..count {
+            let delta=index.checked_mul(stride)
+                .ok_or_else(||invalid("native repeat offset overflow"))?;
+            let delta=usize::try_from(delta)
+                .map_err(|_|invalid("native repeat offset overflow"))?;
+            let member=offset.checked_add(delta)
+                .ok_or_else(||invalid("native repeat offset overflow"))?;
+            self.apply_value(child,element,member)?;
+        }
+        Ok(())
+    }
+    fn apply_aggregate(&mut self,node:&'a crate::NativeCtorConstantNode,
+        ty:crate::TypeId,base:usize)->Result<(),CodegenError> {
+        let (canonical,kind)=self.canonical_kind(ty)?;
+        let children=self.children(node)?;
+        if kind==6 {
+            let (element,count,stride)=self.array_layout(canonical)?;
+            let mut index=0u64;
+            let mut cursor=0usize;
+            while cursor<children.len() {
+                let child=children[cursor];
+                if child.family==2 {
+                    if child.child_count!=1 || child.flags!=0 {
+                        return Err(invalid("unsupported native constant array repetition"));
+                    }
+                    let repeat=native_payload_unsigned(child.payload)
+                        .ok_or_else(||invalid("native array repetition lacks count"))?;
+                    let end=index.checked_add(repeat)
+                        .ok_or_else(||invalid("native array repetition overflow"))?;
+                    if repeat==0 || end>count {
+                        return Err(invalid("native array repetition exceeds array bound"));
+                    }
+                    let child_path=format!("{}.0",child.path);
+                    let value=*self.nodes.get(child_path.as_str())
+                        .ok_or_else(||invalid("native array repetition lacks value"))?;
+                    for position in index..end {
+                        let delta=position.checked_mul(stride)
+                            .ok_or_else(||invalid("native array item offset overflow"))?;
+                        let delta=usize::try_from(delta)
+                            .map_err(|_|invalid("native array item offset overflow"))?;
+                        let offset=base.checked_add(delta)
+                            .ok_or_else(||invalid("native array item offset overflow"))?;
+                        self.apply_value(value,element,offset)?;
+                    }
+                    index=end;
+                    cursor+=1;
+                } else if child.family==3 {
+                    if child.flags&!3!=0 || child.flags&1!=0 || child.flags&2!=0 {
+                        return Err(invalid("unsupported native array designator"));
+                    }
+                    let selected=native_payload_unsigned(child.payload)
+                        .ok_or_else(||invalid("native array designator lacks index"))?;
+                    if selected>=count {
+                        return Err(invalid("native array designator out of bounds"));
+                    }
+                    let delta=selected.checked_mul(stride)
+                        .ok_or_else(||invalid("native array designator offset overflow"))?;
+                    let delta=usize::try_from(delta)
+                        .map_err(|_|invalid("native array designator offset overflow"))?;
+                    let offset=base.checked_add(delta)
+                        .ok_or_else(||invalid("native array designator offset overflow"))?;
+                    let resolved=self.resolve_designators(&children,cursor+1,
+                        element,offset)?;
+                    self.apply_value(resolved.node,resolved.ty,resolved.offset)?;
+                    index=selected+1;
+                    cursor=resolved.next;
+                } else {
+                    if index>=count {
+                        return Err(invalid("too many native constant array items"));
+                    }
+                    let delta=index.checked_mul(stride)
+                        .ok_or_else(||invalid("native array item offset overflow"))?;
+                    let delta=usize::try_from(delta)
+                        .map_err(|_|invalid("native array item offset overflow"))?;
+                    let offset=base.checked_add(delta)
+                        .ok_or_else(||invalid("native array item offset overflow"))?;
+                    self.apply_value(child,element,offset)?;
+                    index+=1;
+                    cursor+=1;
+                }
+            }
+            return Ok(());
+        }
+        if !matches!(kind,7|9) {
+            return Err(invalid("native constant aggregate targets non-aggregate type"));
+        }
+        let fields=checked_record_fields(self.il,canonical)?;
+        let is_union=kind==9;
+        let mut field_index=0usize;
+        let mut cursor=0usize;
+        while cursor<children.len() {
+            let child=children[cursor];
+            if child.family==3 {
+                if child.flags&!3!=0 || child.flags&1!=0 || child.flags&2==0 {
+                    return Err(invalid("unsupported native record designator"));
+                }
+                let value=native_payload_unsigned(child.payload)
+                    .ok_or_else(||invalid("native field designator lacks field"))?;
+                let symbol=crate::SymbolId(u32::try_from(value)
+                    .map_err(|_|invalid("native field designator overflow"))?);
+                let first=fields.iter().position(|f|f.symbol==symbol)
+                    .ok_or_else(||invalid("native field designator out of scope"))?;
+                let field=fields[first];
+                if field.bit_width!=0 || field.bit_offset!=0 {
+                    let value=*children.get(cursor+1)
+                        .ok_or_else(||invalid("native bitfield designator lacks value"))?;
+                    self.apply_bitfield_leaf(value,field,field.ty,base)?;
+                    field_index=first+1;
+                    cursor+=2;
+                    continue;
+                }
+                let offset=base.checked_add(usize::try_from(field.byte_offset)
+                    .map_err(|_|invalid("native field offset overflow"))?)
+                    .ok_or_else(||invalid("native field offset overflow"))?;
+                let resolved=self.resolve_designators(&children,cursor+1,
+                    field.ty,offset)?;
+                self.apply_value(resolved.node,resolved.ty,resolved.offset)?;
+                field_index=first+1;
+                cursor=resolved.next;
+            } else {
+                if is_union && field_index!=0 {
+                    return Err(invalid("positional union structured initializer unsupported"));
+                }
+                let field=*fields.get(field_index)
+                    .ok_or_else(||invalid("too many native constant record items"))?;
+                if field.bit_width!=0 || field.bit_offset!=0 {
+                    self.apply_bitfield_leaf(child,field,field.ty,base)?;
+                    field_index+=1;
+                    cursor+=1;
+                    continue;
+                }
+                let offset=base.checked_add(usize::try_from(field.byte_offset)
+                    .map_err(|_|invalid("native field offset overflow"))?)
+                    .ok_or_else(||invalid("native field offset overflow"))?;
+                self.apply_value(child,field.ty,offset)?;
+                field_index+=1;
+                cursor+=1;
+            }
+        }
+        Ok(())
+    }
+}
+fn structured_constant_initializer(
+    il:&Il, graph:&Graph, function:&str, statement:&str,
+    target_ty:crate::TypeId, size:usize,
+) -> Result<Option<(Vec<u8>,Vec<NativeAggregateInitReloc>)>,CodegenError> {
+    let routine=graph.routine_for_function(function)
+        .ok_or_else(||invalid("missing routine for native constant initializer"))?;
+    let mut nodes=HashMap::new();
+    for node in &il.native_ctor_constant_nodes {
+        if node.routine!=routine || node.position!=0 || node.context!=1 ||
+           node.owner_statement.as_deref()!=Some(statement) ||
+           node.owner_expression.is_some() {continue;}
+        if nodes.insert(node.path.as_str(),node).is_some() {
+            return Err(invalid("duplicate native constant aggregate node"));
+        }
+    }
+    if !nodes.contains_key("0") {return Ok(None);}
+    let mut walk=NativeConstantWalk{
+        il,function,statement,nodes,addresses:&il.constant_addresses,
+        routines:&il.constant_routine_addresses,
+        bytes:vec![0u8;size],relocations:Vec::new(),
+    };
+    let root=*walk.nodes.get("0").expect("checked root presence");
+    walk.apply_value(root,target_ty,0)?;
+    // Relocation slots must remain zero in the base image and disjoint; the
+    // runtime stores are emitted immediately after the base image copy.
+    let mut occupied:Vec<(usize,usize)>=Vec::new();
+    for relocation in &walk.relocations {
+        let end=relocation.offset.checked_add(8)
+            .ok_or_else(||invalid("native aggregate relocation offset overflow"))?;
+        if end>walk.bytes.len() ||
+           walk.bytes[relocation.offset..end].iter().any(|&b|b!=0) {
+            return Err(invalid("native aggregate relocation does not own zeroed bytes"));
+        }
+        if occupied.iter().any(|&(start,other_end)|
+            relocation.offset<other_end && start<end) {
+            return Err(invalid("overlapping native aggregate relocations"));
+        }
+        occupied.push((relocation.offset,end));
+    }
+    Ok(Some((walk.bytes,walk.relocations)))
+}
+fn emit_structured_aggregate_initializer(
+    index:usize,bytes:Vec<u8>,relocations:&[NativeAggregateInitReloc],
+    params:&SymbolSlots<crate::SymbolId>,locals:&SymbolSlots<&crate::LocalVariable>,
+    il:&Il,catalog:&LoweringCatalog<'_>,
+) -> Result<Vec<Stmt>,CodegenError> {
+    if !valid_aggregate_image_len(bytes.len()) {
+        return Err(invalid("structured aggregate initializer cannot be represented by a stack slot"));
+    }
+    let mut body=vec![Stmt::InitializeAggregate(index,bytes)];
+    for relocation in relocations {
+        let address=if relocation.offset==0 {
+            Expr::AddressLocal(index)
+        } else {
+            let offset=i64::try_from(relocation.offset)
+                .map_err(|_|invalid("aggregate relocation offset exceeds host int"))?;
+            Expr::Add(Box::new(Expr::AddressLocal(index)),Box::new(Expr::Constant(offset)))
+        };
+        let target=if relocation.routine {
+            cached_call_decl(catalog,relocation.target)?;
+            Expr::AddressFunction(relocation.target)
+        } else if let Some(slot)=params.slot(relocation.target) {
+            Expr::AddressLocal(locals.len()+slot)
+        } else if let Some(slot)=locals.slot(relocation.target) {
+            Expr::AddressLocal(slot)
+        } else {
+            catalog.global_type(il,relocation.target)?;
+            Expr::AddressGlobal(relocation.target)
+        };
+        let target=if relocation.addend==0 {target} else {
+            Expr::Add(Box::new(target),Box::new(Expr::Constant(relocation.addend)))
+        };
+        body.push(Stmt::Eval(Expr::StoreAddress(
+            CAbiInt{bits:64,signed:false,is_bool:false},
+            Box::new(address),Box::new(target))));
+    }
+    Ok(body)
+}
 /// Decode an addressable scalar or array designator; no implicit load.
 /// For subscript, EDG specifies that pointer and index may appear in either
 /// operand position. The stride is the size of the pointer's element type.
@@ -2032,7 +2708,12 @@ fn lower_address(
                     let offset=i64::try_from(field.byte_offset)
                         .map_err(|_|invalid("field offset exceeds address range"))?;
                     let base=if op==52 {
-                        lower_address(graph,node.operands[0],params,locals,il, catalog)?
+                        let member=node.operands[0];
+                        if record_lvalue_expression(graph,member) {
+                            lower_address(graph,member,params,locals,il, catalog)?
+                        } else {
+                            lower_aggregate_value(graph,member,params,locals,il, catalog)?.1
+                        }
                     } else {
                         lower_c_expression(graph,node.operands[0],params,locals,il, catalog)?
                     };
@@ -2638,6 +3319,18 @@ fn lower_c_expression(
     locals:&SymbolSlots<&crate::LocalVariable>, il: &Il, catalog: &LoweringCatalog<'_>
 ) -> Result<Expr, CodegenError> {
     let node = graph.expression(id).ok_or_else(|| invalid("missing expression"))?;
+    // Struct/union values are addressable temporary/lvalue objects in this
+    // backend. Calls keep their existing ABI lowering (packed register or
+    // materialized result address); every other aggregate value expression
+    // lowers to the address holding its exact complete object representation.
+    if let Some(ty)=node.data.type_id {
+        let call=semantic(2,node.data.kind)==3 &&
+            node.data.operator.is_some_and(|op|semantic(3,op)==54);
+        if !call && catalog.record_size(il,ty)?.is_some() {
+            let (_,value)=lower_aggregate_value(graph,id,params,locals,il,catalog)?;
+            return Ok(value);
+        }
+    }
     // An EDG-generated pointer cast may already have erased the source type
     // before it reaches an assignment or return (not just a call). Validate
     // the original C conversion for *every* such expression, while leaving
@@ -2732,7 +3425,7 @@ fn lower_c_expression(
                 if actual!=Some(*size) {
                     return Err(invalid("aggregate call argument ABI type/size mismatch"));
                 }
-                let address=lower_address(graph,operand,params,locals,il, catalog)?;
+                let (_,address)=lower_aggregate_value(graph,operand,params,locals,il, catalog)?;
                 args.push(target::ABI.lower_aggregate_argument(*size,address));
             } else {
                 args.push(lower_c_expression(graph,operand,params,locals,il, catalog)?);
@@ -2775,31 +3468,6 @@ fn lower_c_expression(
         if il.types.iter().any(|t|t.id==ty && semantic(4,t.kind)==2) {
             callable_type_abi(il,ty)?;
             return lower_c_expression(graph,node.operands[0],params,locals,il, catalog);
-        }
-    }
-    // C struct assignment is an aggregate operation, not an I64 expression.
-    // Only a standalone assignment statement is supported at this stage:
-    // using its aggregate value in another expression needs value-category IR.
-    if semantic(2,node.data.kind)==3 &&
-        node.data.operator.is_some_and(|op|semantic(3,op)==18) &&
-        node.operands.len()==2 {
-        let ty=catalog.canonical(il,expression_type_id(graph,id)?)?;
-        if il.types.iter().any(|def|def.id==ty && matches!(semantic(4,def.kind),7|9)) {
-            if node.data.parent.is_some() {
-                return Err(invalid("aggregate assignment value use unsupported"));
-            }
-            for &operand in &node.operands {
-                if catalog.canonical(il,expression_type_id(graph,operand)?)?!=ty {
-                    return Err(invalid("struct copy operands have different types"));
-                }
-            }
-            check_plain_storage_type(il,expression_type_id(graph,id)?)?;
-            let bytes=checked_aggregate_copy_size(il,ty)?;
-            let dst=lower_address(graph,node.operands[0],params,locals,il, catalog)?;
-            let src=lower_address(graph,node.operands[1],params,locals,il, catalog)?;
-            // C allows copying the complete object representation, including
-            // padding. Qualified members were rejected by the layout check.
-            return Ok(Expr::CopyBytes(bytes,Box::new(dst),Box::new(src)));
         }
     }
     let output = catalog.integer_expression(il,graph,id)?;
@@ -3492,6 +4160,11 @@ fn addressed_expr(expr:&Expr,found:&mut AddressedStorage) {
         Expr::PostAddress(_,_,a) | Expr::PostQualified(_,_,_,a) |
         Expr::PostBitField(_,_,a) =>
             addressed_expr(a,found),
+        Expr::MaterializeAggregate(bytes,a) => {
+            found.temporary_bytes=found.temporary_bytes
+                .saturating_add(u64::from(*bytes)+7);
+            addressed_expr(a,found);
+        }
         Expr::AssignGlobal(symbol,_,a) | Expr::CompoundGlobal(symbol,_,_,_,a) => {
             found.globals.insert(*symbol);
             addressed_expr(a,found);
@@ -3871,6 +4544,17 @@ fn emit_expr(
         Expr::PackAggregate(bytes,pointer) => {
             let address=emit_expr(pointer,fb,params,vars,globals,stack,local_types,calls)?;
             target::ABI.pack_result(fb,address,*bytes)?
+        }
+        Expr::MaterializeAggregate(bytes,packed) => {
+            if !(1..=8).contains(bytes) {
+                return Err(invalid("invalid packed aggregate materialization width"));
+            }
+            let value=emit_expr(packed,fb,params,vars,globals,stack,local_types,calls)?;
+            let slot=fb.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,u32::from(*bytes),3));
+            let address=fb.ins().stack_addr(types::I64,slot,0);
+            target::ABI.materialize_aggregate(fb,address,*bytes,&[value])?;
+            address
         }
         Expr::AtomicCompareExchange{ty,success,failure,weak,object,expected,desired} => {
             // The checked source expression supplies evaluated object, expected
