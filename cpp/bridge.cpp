@@ -5878,9 +5878,13 @@ extern "C" unsigned edgcpp_codegen_kind(unsigned category, unsigned value)
         value == static_cast<unsigned>(fk_std_float128)) return 3;
   } else if (category == 12) {
     // Only builtin operations with an executable source-owned lowering are
-    // normalized; everything else stays unclassified and fails closed.
+    // normalized: addressof, offsetof, and the retained GNU/Clang vector
+    // shuffle and convert operations. Everything else fails closed.
     if (value == static_cast<unsigned>(bok_builtin_addressof)) return 1;
     if (value == static_cast<unsigned>(bok_offsetof)) return 2;
+    if (value == static_cast<unsigned>(bok_builtin_shuffle)) return 3;
+    if (value == static_cast<unsigned>(bok_builtin_shufflevector)) return 4;
+    if (value == static_cast<unsigned>(bok_builtin_convertvector)) return 5;
   }
   return 0;
 }
