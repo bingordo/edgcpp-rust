@@ -2362,6 +2362,8 @@ static bool resolve_designated_value(
 }
 static bool standard_float_image(a_constant_ptr c, a_type_ptr ty,
                                  uint32_t &width, uint64_t &bits);
+static bool x87_long_double_image(a_constant_ptr c, a_type_ptr ty,
+                                  uint64_t &low, uint64_t &high);
 // Shared checked displacement extraction; callers retain their own address
 // eligibility rules and do not emit symbols during aggregate probing.
 static bool native_address_offset(a_constant_ptr value,int64_t &offset)
@@ -2481,9 +2483,25 @@ static bool write_initializer_leaf(a_constant_ptr value,a_type_ptr type,
   if (value->kind == ck_float && type->kind == tk_float) {
     uint32_t width = 0;
     uint64_t bits = 0;
-    if (!standard_float_image(value, type, width, bits)) return false;
-    for (unsigned i = 0; i < width / 8; ++i)
-      bytes[offset + i] = static_cast<uint8_t>(bits >> (8 * i));
+    if (standard_float_image(value, type, width, bits)) {
+      for (unsigned i = 0; i < width / 8; ++i)
+        bytes[offset + i] = static_cast<uint8_t>(bits >> (8 * i));
+      return true;
+    }
+    // SysV x86-64 long double leaves use the exact x87 image: ten
+    // little-endian value bytes followed by six zero padding bytes to
+    // the 16-byte object slot. Any other extended format fails closed
+    // here rather than silently zeroing or truncating the leaf.
+    uint64_t ld_low = 0, ld_high = 0;
+    if (!x87_long_double_image(value, type, ld_low, ld_high) ||
+        type->size != 16 || offset > bytes.size() ||
+        type->size > bytes.size() - offset)
+      return false;
+    for (unsigned i = 0; i < 16; ++i) {
+      const uint64_t word = i < 8 ? ld_low : ld_high;
+      bytes[offset + i] =
+          static_cast<uint8_t>((word >> (8 * (i % 8))) & 0xff);
+    }
     return true;
   }
   if (value->kind == ck_string && type->kind == tk_array &&
