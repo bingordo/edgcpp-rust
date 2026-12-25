@@ -996,3 +996,20 @@ fn retained_builtin_operation_kinds_include_supported_vector_forms() {
     assert_eq!(graph::native_builtin_operation_kind(raw[3]),4,"shufflevector");
     assert_eq!(graph::native_builtin_operation_kind(raw[4]),5,"convertvector");
 }
+
+#[test]
+fn size_family_kinds_have_distinct_semantic_ids() {
+    // enk_sizeof/enk_datasizeof/enk_alignof share variant family 4, but
+    // the expression-kind normalization must keep them distinct (7/8/9)
+    // so a consumer can never substitute one layout quantity for another.
+    let kinds:Vec<u32>=(0..4096)
+        .filter(|&kind| graph::native_expression_variant_family(kind)==4)
+        .collect();
+    assert_eq!(kinds.len(),3);
+    let mut semantics:Vec<u32>=kinds
+        .iter()
+        .map(|&kind| graph::native_expression_kind(kind))
+        .collect();
+    semantics.sort_unstable();
+    assert_eq!(semantics,vec![7,8,9]);
+}
