@@ -99,6 +99,77 @@ fn aggregate_repetition_initializers_match_gcc() {
 }
 
 #[test]
+fn fp_aggregate_initializers_and_values_match_gcc() {
+    differential(
+        "m8_fp_aggregates.c", "m8_fp_aggregates_driver.c",
+        &["--c11"], "c11",
+    );
+}
+
+fn fp_fail_closed(fixture_name: &str, expected: &str) {
+    let source = fixture(fixture_name);
+    let args = vec![
+        "edgcpfe".to_owned(), "--c11".to_owned(),
+        source.to_string_lossy().into_owned(),
+    ];
+    let compiled = compile(&args).expect("EDG bridge snapshot");
+    assert_eq!(compiled.status, 0, "EDG parses {fixture_name}");
+    let error = emit_edg_object(&compiled.il)
+        .expect_err("negative fixture must fail closed");
+    let message = format!("{error:?}");
+    assert!(message.contains(expected),
+        "unexpected fail-closed diagnostic for {fixture_name}: {message}");
+}
+
+#[test]
+fn fp_aggregate_abi_remains_fail_closed() {
+    fp_fail_closed(
+        "m8_fp_aggregate_bad_abi.c",
+        "non-INTEGER SysV aggregate member unsupported",
+    );
+}
+
+#[test]
+fn fp_aggregate_string_literal_pointer_remains_fail_closed() {
+    fp_fail_closed(
+        "m8_fp_aggregate_bad_string_pointer.c",
+        "native aggregate address leaf lacks source identity",
+    );
+}
+
+#[test]
+fn fp_aggregate_global_string_literal_remains_fail_closed() {
+    fp_fail_closed(
+        "m8_fp_aggregate_bad_global_string_pointer.c",
+        "unsupported literal/routine initializer relocation",
+    );
+}
+
+#[test]
+fn fp_aggregate_static_local_remains_fail_closed() {
+    fp_fail_closed(
+        "m8_fp_aggregate_bad_static_local.c",
+        "no single supported aggregate initializer",
+    );
+}
+
+#[test]
+fn fp_aggregate_extended_leaf_remains_fail_closed() {
+    fp_fail_closed(
+        "m8_fp_aggregate_bad_extended_leaf.c",
+        "unsupported aggregate/element size",
+    );
+}
+
+#[test]
+fn fp_aggregate_dynamic_leaf_remains_fail_closed() {
+    fp_fail_closed(
+        "m8_fp_aggregate_bad_dynamic_leaf.c",
+        "unsupported C expression type",
+    );
+}
+
+#[test]
 fn malformed_nonzero_pointer_aggregate_initializer_fails_closed() {
     let source = fixture("m8_aggregate_bad_nonzero_pointer.c");
     let args = vec![

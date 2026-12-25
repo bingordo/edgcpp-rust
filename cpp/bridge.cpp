@@ -1435,6 +1435,9 @@ static edgcpp_field expression_integer_payload(an_expr_node_ptr node)
 
 static bool initializer_address_leaf(a_constant_ptr c,uint32_t &symbol,
     int64_t &offset,bool &routine);
+static a_type_ptr object_initializer_type(a_type_ptr type);
+static bool standard_float_image(a_constant_ptr c, a_type_ptr ty,
+                                 uint32_t &width, uint64_t &bits);
 static bool emit_initializer_constant_node(a_constant_ptr c,
     const constant_tree_owner &owner,const std::string &path,const std::string &parent)
 {
@@ -1486,6 +1489,17 @@ static bool emit_initializer_constant_node(a_constant_ptr c,
   } else if (c->kind == ck_integer) {
     family=4;
     payload = native_integer_payload(c);
+  } else if (c->kind == ck_float) {
+    // Exact standard binary32/binary64 leaf image. Only leaves for which
+    // the bridge owns the host IEEE bytes are emitted; extended kinds stay
+    // flagged so the backend rejects them before any ELF emission.
+    family=6;
+    uint32_t width=0;
+    uint64_t bits=0;
+    if (standard_float_image(c,object_initializer_type(c->type),width,bits))
+      payload=num(bits);
+    else
+      flags=1;
   } else if (c->kind == ck_dynamic_init) {
     family=5;
     const auto d=c->variant.dynamic_init.ptr;

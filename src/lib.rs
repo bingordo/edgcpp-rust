@@ -5050,6 +5050,12 @@ fn valid_ctor_constant_node(n:&NativeCtorConstantNode)->bool {
         4=>n.child_count==0 && n.flags==0,
         5=>n.child_count<=1 &&
             matches!(n.payload,Some(Unsigned(v)) if v<=255),
+        // Standard IEEE float leaf: exact payload bits, or an explicit flag
+        // reporting that no exact image was available. The backend rejects
+        // flagged leaves rather than guessing an extended representation.
+        6=>n.child_count==0 && n.flags<=1 &&
+            if n.flags==0 {matches!(n.payload,Some(Unsigned(_)))}
+            else {n.payload.is_none()},
         _=>false,
     }
 }
