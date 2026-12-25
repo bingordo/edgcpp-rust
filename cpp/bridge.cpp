@@ -2539,6 +2539,18 @@ static bool constant_initializer_image(
         if (!valid || !resolve_designated_value(work.current,type,base,bytes,child))
           return false;
       } else {
+        // Anonymous and zero-width bit-fields own layout bits but no
+        // positional initializer slot: C11 brace initializers skip
+        // them, and a zero-width field has no bits to pack. Advance
+        // past them without consuming the current constant, exactly
+        // as the named-field walk below advances after each member.
+        while (work.field!=nullptr && work.field->is_bit_field) {
+          const char *field_name=source_name(work.field->source_corresp);
+          if (work.field->bit_size!=0 && field_name!=nullptr &&
+              field_name[0]!='\0')
+            break;
+          work.field=work.field->next;
+        }
         if (work.field==nullptr) return false;
         if (work.field->is_bit_field) {
           if (!pack_constant_bitfield(current,work.field,base,bytes)) return false;
