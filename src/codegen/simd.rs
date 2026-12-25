@@ -2439,7 +2439,12 @@ fn emit_stmt(ctx: &mut FnCtx<'_>, fb: &mut FunctionBuilder<'_>, id: crate::graph
     let path = node.data.path.clone();
     let function = node.data.function.clone();
     match semantic(1, node.data.kind) {
-        0 => Ok(true),
+        22 => {
+            if node.expression.is_some() || !node.children.is_empty() {
+                return Err(reject("empty statement has an expression or nested statement"));
+            }
+            Ok(true)
+        }
         1 => {
             let value = match node.expression {
                 Some(expr) => Some(lower_expr(ctx, fb, expr)?),

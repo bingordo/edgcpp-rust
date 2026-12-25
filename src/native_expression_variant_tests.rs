@@ -962,3 +962,21 @@ fn retained_c_expression_and_initializer_kinds_have_distinct_semantic_ids() {
     dynamic.dedup();
     assert_eq!(dynamic.len(),8);
 }
+
+#[test]
+fn retained_empty_statement_has_distinct_stable_kind() {
+    let mut raw:Vec<u32>=(1..=22)
+        .map(|semantic_id| {
+            (0..4096).find(|&kind| graph::native_statement_kind(kind)==semantic_id)
+                .unwrap_or_else(|| panic!("missing native statement semantic id {semantic_id}"))
+        }).collect();
+    assert_eq!(raw.len(),22);
+    raw.sort_unstable();
+    raw.dedup();
+    assert_eq!(raw.len(),22);
+    let empty=(0..4096).find(|&kind| graph::native_statement_kind(kind)==22)
+        .expect("native empty statement kind");
+    assert_ne!(empty,0);
+    assert_eq!(graph::native_statement_kind(255),0,
+        "unmapped statement kinds must remain zero");
+}
