@@ -29,6 +29,7 @@ struct FpScalarGlobal {
     name:String,
     ty:FloatType,
     linkage:Linkage,
+    tls:bool,
     initializer:Option<Vec<u8>>,
 }
 use cranelift_frontend::Variable;
@@ -1988,6 +1989,8 @@ fn emit_scalar_float_bodies_with_globals(
     let mut flags=settings::builder();
     flags.set("opt_level","speed")
         .map_err(|e|CodegenError::Backend(e.to_string()))?;
+    flags.set("tls_model","elf_gd")
+        .map_err(|e|CodegenError::Backend(e.to_string()))?;
     let isa=cranelift_codegen::isa::lookup_by_name(target::ABI.isa_name())
         .map_err(|e|CodegenError::UnsupportedTarget(e.to_string()))?
         .finish(settings::Flags::new(flags))
@@ -2008,7 +2011,7 @@ fn emit_scalar_float_bodies_with_globals(
             !matches!(g.linkage,Linkage::Import|Linkage::Local|Linkage::Export) {
             return Err(reject("invalid or duplicate checked FP data symbol"));
         }
-        let id=module.declare_data(&g.name,g.linkage,true,false)
+        let id=module.declare_data(&g.name,g.linkage,true,g.tls)
             .map_err(|e|CodegenError::Backend(e.to_string()))?;
         global_ids.insert(g.symbol,(id,g.ty));
     }
@@ -2332,19 +2335,18 @@ pub(super) fn is_standard_fp_global_type(il:&Il,symbol:crate::SymbolId)->bool {
 
 // Reused by the integer CFG emitter for unreferenced, externally visible
 // C float/double definitions that still need an ELF data symbol.
-type FpGlobalImage=(String,FloatType,Linkage,Option<Vec<u8>>);
+type FpGlobalImage=(String,FloatType,Linkage,bool,Option<Vec<u8>>);
 fn checked_fp_global_image(
-    meta:&crate::GlobalVariable,name:&str,declared:crate::TypeId,
-    ty:FloatType,static_local:bool,images:Option<Option<&crate::GlobalFloatInitializer>>,
+    storage:super::CheckedGlobalStorage,declared:crate::TypeId,
+    ty:FloatType,images:Option<Option<&crate::GlobalFloatInitializer>>,
 )->Result<FpGlobalImage,CodegenError> {
-    if !matches!(meta.linkage,1|2|3) ||
-        meta.thread_local || meta.local_to_function || static_local {
-        return Err(reject("FP globals need ordinary C storage and source metadata"));
+    if !safe_scalar_external_name(&storage.name) {
+        return Err(reject("FP global has unsafe/non-C symbol name"));
     }
-    if !safe_scalar_external_name(name) {
-        return Err(reject("FP external global has unsafe/non-C symbol name"));
+    if storage.local_static && storage.linkage!=2 {
+        return Err(reject("FP function-local static needs internal linkage"));
     }
-    let initializer=if meta.explicit_initializer {
+    let initializer=if storage.explicit_initializer {
         let image=images.ok_or_else(||
             reject("explicit FP global initializer lacks exact native IEEE image"))?
             .ok_or_else(||reject("ambiguous native FP global initializer image"))?;
@@ -2359,33 +2361,24 @@ fn checked_fp_global_image(
         }
         None
     };
-    let linkage=match meta.linkage {
-        1 if meta.explicit_initializer=>Linkage::Export,
+    let linkage=match storage.linkage {
+        1 if storage.explicit_initializer=>Linkage::Export,
         1=>Linkage::Import,2=>Linkage::Local,3=>Linkage::Export,
         _=>return Err(reject("unknown FP global storage linkage")),
     };
-    Ok((name.to_owned(),ty,linkage,initializer))
+    Ok((storage.name,ty,linkage,storage.tls,initializer))
 }
 pub(super) fn source_fp_global(
     il:&Il,symbol:crate::SymbolId,
 )->Result<FpGlobalImage,CodegenError> {
-    let mut metas=il.global_variables.iter().filter(|g|g.symbol==symbol);
-    let meta=metas.next().ok_or_else(||
-        reject("FP global is not an EDG-classified file-scope object"))?;
-    if metas.next().is_some() {
-        return Err(reject("FP global has ambiguous native storage metadata"));
-    }
-    let name=il.symbols.iter().find(|s|s.id==symbol && s.kind==2)
-        .map(|s|s.name.as_str())
-        .ok_or_else(||reject("FP global has no native variable identity"))?;
+    let storage=super::checked_global_storage(il,symbol)?;
     let declared=il.symbol_types.iter().find(|s|s.symbol==symbol)
         .ok_or_else(||reject("FP global declaration has no native source type"))?.ty;
     check_plain_fp_local(il,declared)?;
     let ty=type_from_edg(il,declared)?;
     let mut images=il.global_float_initializers.iter().filter(|v|v.symbol==symbol);
     let image=images.next().map(|image|if images.next().is_some() {None} else {Some(image)});
-    checked_fp_global_image(meta,name,declared,ty,
-        il.static_local_owners.iter().any(|s|s.symbol==symbol),image)
+    checked_fp_global_image(storage,declared,ty,image)
 }
 // Native FP metadata is immutable for one compilation. Cache only successful
 // type checks; an unsupported or malformed type keeps its original diagnostic.
@@ -2408,6 +2401,7 @@ fn index_exact<K:std::hash::Hash+Eq,V>(
 }
 type NativeFpSignature=(Vec<ScalarType>,ScalarType);
 struct FpMetadata<'a> {
+    il:&'a Il,
     scalar:NativeTypeCache<ScalarType>,
     float:NativeTypeCache<FloatType>,
     data_pointer:NativeTypeCache<FloatType>,
@@ -2419,10 +2413,8 @@ struct FpMetadata<'a> {
     details:HashMap<crate::TypeId,&'a crate::TypeDetail>,
     plain:NativeTypeCache<()>,
     routine_symbols:HashMap<crate::SymbolId,&'a crate::Symbol>,
-    variable_symbols:HashMap<crate::SymbolId,&'a str>,
     global_variables:HashMap<crate::SymbolId,Option<&'a crate::GlobalVariable>>,
     global_initializers:HashMap<crate::SymbolId,Option<&'a crate::GlobalFloatInitializer>>,
-    static_locals:std::collections::HashSet<crate::SymbolId>,
     global_images:std::cell::RefCell<HashMap<crate::SymbolId,FpGlobalImage>>,
     float_types:HashMap<crate::TypeId,&'a crate::CFloatType>,
     integer_types:HashMap<crate::TypeId,&'a crate::CIntegerType>,
@@ -2442,13 +2434,13 @@ struct FpMetadata<'a> {
 impl<'a> FpMetadata<'a> {
     fn new(il:&'a Il)->Self {
         let mut m=Self {
-            scalar:Default::default(),float:Default::default(),
+            il,scalar:Default::default(),float:Default::default(),
             data_pointer:Default::default(),function_pointer:Default::default(),
             canonical:Default::default(),signatures:Default::default(),plain:Default::default(),
             callable_representatives:Default::default(),details:HashMap::new(),
             routine_symbols:HashMap::new(),symbol_types:HashMap::new(),types:HashMap::new(),
-            variable_symbols:HashMap::new(),global_variables:HashMap::new(),
-            global_initializers:HashMap::new(),static_locals:Default::default(),
+            global_variables:HashMap::new(),
+            global_initializers:HashMap::new(),
             global_images:Default::default(),float_types:HashMap::new(),
             integer_types:HashMap::new(),layouts:HashMap::new(),
             prototypes:HashMap::new(),parameters:HashMap::new(),definitions:Default::default(),
@@ -2457,7 +2449,6 @@ impl<'a> FpMetadata<'a> {
         };
         for symbol in &il.symbols {
             if symbol.kind==1 {m.routine_symbols.entry(symbol.id).or_insert(symbol);}
-            if symbol.kind==2 {m.variable_symbols.entry(symbol.id).or_insert(symbol.name.as_str());}
         }
         for ty in &il.symbol_types {m.symbol_types.entry(ty.symbol).or_insert(ty.ty);}
         for ty in &il.types {m.types.entry(ty.id).or_insert(ty);}
@@ -2467,7 +2458,6 @@ impl<'a> FpMetadata<'a> {
         for layout in &il.type_object_sizes {m.layouts.entry(layout.owner).or_insert(layout);}
         for v in &il.global_variables {index_exact(&mut m.global_variables,v.symbol,v);}
         for v in &il.global_float_initializers {index_exact(&mut m.global_initializers,v.symbol,v);}
-        for v in &il.static_local_owners {m.static_locals.insert(v.symbol);}
         for sig in &il.function_signatures {m.prototypes.entry(sig.owner).or_insert(sig);}
         for p in &il.type_parameters {m.parameters.entry(p.owner).or_default().push(p);}
         for p in m.parameters.values_mut() {p.sort_by_key(|p|p.position);}
@@ -2498,17 +2488,16 @@ impl<'a> FpMetadata<'a> {
     }
     fn global(&self,symbol:crate::SymbolId)->Result<FpGlobalImage,CodegenError> {
         if let Some(image)=self.global_images.borrow().get(&symbol) {return Ok(image.clone());}
-        let meta=self.global_variables.get(&symbol)
-            .ok_or_else(||reject("FP global is not an EDG-classified file-scope object"))?
-            .ok_or_else(||reject("FP global has ambiguous native storage metadata"))?;
-        let name=self.variable_symbols.get(&symbol)
-            .ok_or_else(||reject("FP global has no native variable identity"))?;
+        if !self.global_variables.contains_key(&symbol) {
+            return Err(reject("FP global is not an EDG-classified file-scope object"));
+        }
+        let storage=super::checked_global_storage(self.il,symbol)?;
         let declared=*self.symbol_types.get(&symbol)
             .ok_or_else(||reject("FP global declaration has no native source type"))?;
         self.plain(declared)?;
         let ty=self.float(declared)?;
-        let image=checked_fp_global_image(meta,name,declared,ty,
-            self.static_locals.contains(&symbol),self.global_initializers.get(&symbol).copied())?;
+        let image=checked_fp_global_image(storage,declared,ty,
+            self.global_initializers.get(&symbol).copied())?;
         self.global_images.borrow_mut().insert(symbol,image.clone());
         Ok(image)
     }
@@ -3455,20 +3444,29 @@ fn lower_fp_leaf(
             let mut found=false;
             for decl in ctx.graph.declarations_at(function,path) {
                 found=true;
-                if decl.is_vla || !ctx.locals.contains_key(&decl.symbol) {
+                if decl.is_vla {
                     return Err(reject("FP declaration is not a checked automatic scalar"));
                 }
-                let index=ctx.locals.get(&decl.symbol).copied()
-                    .ok_or_else(||reject("FP declaration local symbol missing"))?;
-                // StackFloat changes only the internal placement of a
-                // source C float/double, never its native declaration type.
                 let native=ctx.metadata.scalar(decl.ty)?;
-                let expected=match ctx.local_types[index] {
-                    ScalarType::StackFloat(t)=>ScalarType::Float(t),
-                    other=>other,
-                };
-                if native!=expected {
-                    return Err(reject("FP declaration source ABI type mismatch"));
+                if let Some(index)=ctx.locals.get(&decl.symbol).copied() {
+                    // StackFloat changes only the internal placement of a
+                    // source C float/double, never its native declaration type.
+                    let expected=match ctx.local_types[index] {
+                        ScalarType::StackFloat(t)=>ScalarType::Float(t),
+                        other=>other,
+                    };
+                    if native!=expected {
+                        return Err(reject("FP declaration source ABI type mismatch"));
+                    }
+                } else {
+                    let storage=super::checked_global_storage(ctx.metadata.il,decl.symbol)?;
+                    if !storage.local_static {
+                        return Err(reject("FP declaration is not a checked automatic scalar"));
+                    }
+                    let (_,ty,_,_,_)=ctx.metadata.global(decl.symbol)?;
+                    if native!=ScalarType::Float(ty) {
+                        return Err(reject("FP static declaration source ABI type mismatch"));
+                    }
                 }
             }
             if !found {return Err(reject("FP declaration missing native symbol"));}
@@ -3823,12 +3821,10 @@ pub(super) fn maybe_emit_edg_float_object(il:&Il)
         }
     }
     if !found_float {return Ok(None);}
-    // Allow only ordinary, source-classified C file-scope data. Explicit
-    // initialization requires a separate native IEEE byte-image event.
-    if il.global_variables.iter().any(|g|
-        !matches!(g.linkage,1|2|3) ||
-        g.thread_local || g.local_to_function) {
-        return Err(reject("FP source module has unsupported TLS/local globals"));
+    // Every native global/TLS/static-local storage identity must be checked
+    // before any FP function body or object is emitted.
+    for g in &il.global_variables {
+        let _=super::checked_global_storage(il,g.symbol)?;
     }
     let mut locals_by_routine=HashMap::<_,Vec<_>>::new();
     for local in &il.local_variables {
@@ -3891,7 +3887,19 @@ pub(super) fn maybe_emit_edg_float_object(il:&Il)
         let mut local_syms=HashMap::with_capacity(locals.len());
         let mut local_types=Vec::with_capacity(locals.len());
         for local in locals {
-            if local.static_storage || local.compiler_generated ||
+            if local.static_storage {
+                if local.compiler_generated || local.structured_binding ||
+                    local.handler_parameter {
+                    return Err(reject("unsupported FP local storage class"));
+                }
+                let storage=super::checked_global_storage(il,local.symbol)?;
+                if !storage.local_static {
+                    return Err(reject("FP static local lacks function-local storage"));
+                }
+                let _=metadata.global(local.symbol)?;
+                continue;
+            }
+            if local.compiler_generated ||
                 local.structured_binding || local.handler_parameter ||
                 local_syms.contains_key(&local.symbol) {
                 return Err(reject("unsupported FP local storage class"));
@@ -3939,8 +3947,8 @@ pub(super) fn maybe_emit_edg_float_object(il:&Il)
     for g in &il.global_variables {
         if (g.linkage!=1 || g.explicit_initializer) && seen.insert(g.symbol) {
             let symbol=g.symbol;
-            let (name,ty,linkage,initializer)=metadata.global(symbol)?;
-            fp_globals.push(FpScalarGlobal {symbol,name,ty,linkage,initializer});
+            let (name,ty,linkage,tls,initializer)=metadata.global(symbol)?;
+            fp_globals.push(FpScalarGlobal {symbol,name,ty,linkage,tls,initializer});
         }
     }
     for expr in &il.expressions {
@@ -3948,8 +3956,8 @@ pub(super) fn maybe_emit_edg_float_object(il:&Il)
         let Some(symbol)=expr.symbol_id else {continue;};
         if metadata.global_variables.contains_key(&symbol) &&
             seen.insert(symbol) {
-            let (name,ty,linkage,initializer)=metadata.global(symbol)?;
-            fp_globals.push(FpScalarGlobal {symbol,name,ty,linkage,initializer});
+            let (name,ty,linkage,tls,initializer)=metadata.global(symbol)?;
+            fp_globals.push(FpScalarGlobal {symbol,name,ty,linkage,tls,initializer});
         }
     }
     emit_scalar_float_bodies_with_globals(&functions,true,&fp_globals).map(Some)
@@ -3974,7 +3982,7 @@ mod tests {
         let bits=0x8000_0000_0000_0000_u64;
         let g=FpScalarGlobal {
             symbol:crate::SymbolId(100),name:"m14_exact_global_data".into(),
-            ty:FloatType::F64,linkage:Linkage::Export,
+            ty:FloatType::F64,linkage:Linkage::Export,tls:false,
             initializer:Some(bits.to_le_bytes().to_vec()),
         };
         let elf=emit_scalar_float_bodies_with_globals(&[f.clone()],true,&[g.clone()]).unwrap();
@@ -3991,7 +3999,7 @@ mod tests {
         assert!(emit_scalar_float_bodies_with_globals(&[f.clone()],true,&[g.clone(),bad]).is_err());
         let zero=FpScalarGlobal {
             symbol:crate::SymbolId(102),name:"m14_exact_zero_global".into(),
-            ty:FloatType::F32,linkage:Linkage::Local,initializer:None,
+            ty:FloatType::F32,linkage:Linkage::Local,tls:false,initializer:None,
         };
         assert!(emit_scalar_float_bodies_with_globals(&[f],true,&[g,zero]).is_ok());
     }
@@ -5573,9 +5581,9 @@ mod audit_resource_budget_tests {
             locals:vec![],statements:body,
         };
         let globals=[FpScalarGlobal {symbol:global,name:"load_data".into(),ty:t,
-            linkage:Linkage::Import,initializer:None},
+            linkage:Linkage::Import,tls:false,initializer:None},
             FpScalarGlobal {symbol:other,name:"store_data".into(),ty:t,
-            linkage:Linkage::Export,initializer:None}];
+            linkage:Linkage::Export,tls:false,initializer:None}];
         let object=emit_scalar_float_bodies_with_globals(&[f],true,&globals).unwrap();
         assert_eq!(&object[..4],b"\x7fELF");
         assert!(object.windows(long_name.len()).any(|w|w==long_name.as_bytes()));

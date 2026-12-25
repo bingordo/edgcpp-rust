@@ -1090,7 +1090,12 @@ jobs:
             gcc -std=c11 -O2 -Wall -Wextra -Werror edg_m14_own_fp_globals.o m14_fp_zero_owned_globals_driver.c -lm -o cranelift_m14_own_fp_globals
             ./gcc_m14_own_fp_globals
             ./cranelift_m14_own_fp_globals
-            for source in m14_fp_zero_owned_globals_bad_tls.c m14_fp_zero_owned_globals_bad_volatile.c m14_fp_zero_owned_globals_bad_alias.c; do
+            if ! ../../../edgcpp-rust/target/debug/examples/codegen edg_m14_own_fp_globals_tls.o --c11 m14_fp_zero_owned_globals_tls.c >m14_own_fp_globals_tls.log 2>&1; then
+              cat m14_own_fp_globals_tls.log
+              exit 1
+            fi
+            readelf -s edg_m14_own_fp_globals_tls.o | grep -q 'TLS.*m14_tls_zero'
+            for source in m14_fp_zero_owned_globals_bad_volatile.c m14_fp_zero_owned_globals_bad_alias.c; do
               rm -f bad_fp_own_data.o bad_fp_own_data.log
               if ../../../edgcpp-rust/target/debug/examples/codegen bad_fp_own_data.o --c11 "$source" >bad_fp_own_data.log 2>&1; then
                 echo "Unsupported FP owned data behavior unexpectedly compiled: $source"
@@ -1341,7 +1346,13 @@ jobs:
             gcc -std=c11 -O2 -Wall -Wextra -Werror m14_init_fp.o m14_fp_initialized_globals_driver.c -lm -o clif_m14_init_fp
             ./gcc_m14_init_fp
             ./clif_m14_init_fp
-            for source in m14_fp_initialized_globals_bad_volatile.c m14_fp_initialized_globals_bad_tls.c m14_fp_initialized_globals_bad_nonfp.c; do
+            if ! ../../../edgcpp-rust/target/debug/examples/codegen m14_init_fp_tls.o --c11 m14_fp_initialized_globals_tls.c >m14_init_fp_tls.log 2>&1; then
+              cat m14_init_fp_tls.log
+              exit 1
+            fi
+            readelf -s m14_init_fp_tls.o | grep -q 'TLS.*m14_init_tls'
+            readelf -S m14_init_fp_tls.o | grep -q '.tdata'
+            for source in m14_fp_initialized_globals_bad_volatile.c m14_fp_initialized_globals_bad_nonfp.c; do
               rm -f bad_m14_init_fp.o bad_m14_init_fp.log
               if ../../../edgcpp-rust/target/debug/examples/codegen bad_m14_init_fp.o --c11 "$source" >bad_m14_init_fp.log 2>&1; then
                 echo "Unverified FP global initializer unexpectedly compiled: $source"

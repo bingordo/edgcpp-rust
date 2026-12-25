@@ -56,10 +56,10 @@ Only native EDG file-scope variables of exact standard C `float` or
 - The two CI stages inspect actual ELF symbols with `nm`,
   compile and link separate GCC/EDG objects, execute both versions,
   and require no partially emitted ELF on negative cases.
-- Negative fixtures reject explicit floating-point initializers,
-  TLS and function-local static objects, volatile/global qualified
-  effects, integer data interpreted as FP, and address-taken pointer
-  aliases.
+ - Negative fixtures reject explicit floating-point initializers,
+  volatile/global qualified effects, integer data interpreted as FP,
+  and address-taken pointer aliases. Source-owned TLS and function-local
+  static FP objects are now supported as described below.
 
 ## Remaining memory functionality
 
@@ -69,11 +69,30 @@ Only native EDG file-scope variables of exact standard C `float` or
 - Address-taken and aliased **FP automatic locals**, FP pointer
   indirections and array/field lvalues, general pointer provenance
   and memory SSA.
-- Volatile/TLS/atomic FP memory effects and C fenv interaction with
+ - Volatile/atomic FP memory effects and C fenv interaction with
   storage and native rounding modes.
 - Broader C FP conditions/side effects, INTEGER/FP casts,
   SysV aggregates, and a separately executable native
   `bingordo/compiler` adapter.
+
+ ## Source-owned TLS and function-local static storage
+
+Source-owned C `_Thread_local` and function-local static F32/F64 objects use
+the same checked ELF storage contract. The native bridge exports storage
+metadata and exact constant initializer images for function-local statics
+(events 47/100 plus the existing integer/IEEE image events). Rust derives
+internal ELF symbol names from the native routine and symbol identities, never
+from source spelling, and fails closed on missing or ambiguous ownership,
+external linkage, or unsupported initializers.
+
+Cranelift 0.121 lowers `tls_value` with the ELF general-dynamic TLS model;
+declared TLS symbols become `.tdata`/`.tbss` definitions or TLS imports and
+accesses call `__tls_get_addr`. Function-local statics become internal
+`.data`/`.bss` objects with program lifetime. GCC-linked runtime fixtures with
+`pthread` cover per-thread TLS isolation, cross-object TLS definitions and
+imports, initialized storage, persistent static locals, and address/lvalue
+access on the integer path. Unsupported static aggregate initializers and
+malformed static-local ownership reject before an object is emitted.
 
 This is part of the still-open [M14 issue #60](https://github.com/bingordo/edgcpp-rust/issues/60).
 C11 atomic expansion is separately deferred in

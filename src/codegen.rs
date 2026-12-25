@@ -179,6 +179,80 @@ pub enum CodegenError {
     Backend(String),
 }
 
+/// Source-owned ELF storage identity for an ordinary file-scope or
+/// function-local static C object. Thread-local storage is an ELF data
+/// attribute on the same object; function-local statics use a deterministic
+/// internal symbol identity derived from the native routine and symbol IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CheckedGlobalStorage {
+    pub name: String,
+    pub tls: bool,
+    pub local_static: bool,
+    pub linkage: u32,
+    pub explicit_initializer: bool,
+}
+
+pub(super) fn checked_global_storage(
+    il: &Il, symbol: crate::SymbolId,
+) -> Result<CheckedGlobalStorage, CodegenError> {
+    let invalid = |message: String| CodegenError::InvalidFunction(message);
+    let mut metas = il.global_variables.iter().filter(|g| g.symbol == symbol);
+    let meta = metas.next().ok_or_else(|| invalid(format!(
+        "unresolved/non-storage global symbol {}", symbol.0)))?;
+    if metas.next().is_some() {
+        return Err(invalid(format!(
+            "ambiguous native storage metadata for {}", symbol.0)));
+    }
+    if !matches!(meta.linkage, 1..=3) {
+        return Err(invalid(format!(
+            "unknown native storage linkage {} for {}", meta.linkage, symbol.0)));
+    }
+    let mut owners = il.static_local_owners.iter().filter(|o| o.symbol == symbol);
+    let owner = owners.next();
+    if owners.next().is_some() {
+        return Err(invalid(format!(
+            "ambiguous function-local static owner for {}", symbol.0)));
+    }
+    let local_static = meta.local_to_function || owner.is_some();
+    if local_static {
+        let owner = owner.ok_or_else(|| invalid(format!(
+            "function-local static {} lacks native routine ownership", symbol.0)))?;
+        if meta.linkage != 2 {
+            return Err(invalid(format!(
+                "function-local static {} must have internal linkage", symbol.0)));
+        }
+        let mut locals = il.local_variables.iter().filter(|v| v.symbol == symbol);
+        let local = locals.next().ok_or_else(|| invalid(format!(
+            "function-local static {} lacks native local declaration", symbol.0)))?;
+        if locals.next().is_some() || local.routine != owner.routine ||
+            !local.static_storage || local.structured_binding ||
+            local.handler_parameter || local.compiler_generated {
+            return Err(invalid(format!(
+                "unsupported function-local static storage for {}", symbol.0)));
+        }
+        if !il.symbols.iter().any(|s| s.id == symbol && s.kind == 2) {
+            return Err(invalid(format!(
+                "function-local static {} lacks native variable symbol", symbol.0)));
+        }
+        let mut name = format!("edg_static_local_{}_{}", owner.routine.0, symbol.0);
+        while il.symbols.iter().any(|s| s.name == name) {
+            name.push('_');
+        }
+        return Ok(CheckedGlobalStorage {
+            name, tls: meta.thread_local, local_static: true,
+            linkage: meta.linkage, explicit_initializer: meta.explicit_initializer,
+        });
+    }
+    let name = il.symbols.iter().find(|s| s.id == symbol && s.kind == 2)
+        .map(|s| s.name.clone())
+        .ok_or_else(|| invalid(format!(
+            "global {} lacks native variable symbol", symbol.0)))?;
+    Ok(CheckedGlobalStorage {
+        name, tls: meta.thread_local, local_static: false,
+        linkage: meta.linkage, explicit_initializer: meta.explicit_initializer,
+    })
+}
+
 fn emit_expr(
     expr: &Expr,
     builder: &mut FunctionBuilder<'_>,
@@ -1113,6 +1187,53 @@ mod tests {
         });
         assert!(matches!(canonical_abi_type(&il, TypeId(5)),
             Err(CodegenError::InvalidFunction(_))));
+    }
+
+    #[test]
+    fn checked_global_storage_accepts_tls_and_owns_static_locals() {
+        use crate::{GlobalVariable,LocalVariable,StaticLocalOwner,Symbol,SymbolId};
+        let mut il=Il::default();
+        il.symbols.extend([
+            Symbol{id:SymbolId(2),kind:2,name:"local_value".into()},
+            Symbol{id:SymbolId(3),kind:2,name:"exported_tls".into()},
+            Symbol{id:SymbolId(99),kind:2,name:"edg_static_local_1_2".into()},
+        ]);
+        il.global_variables.extend([
+            GlobalVariable{symbol:SymbolId(2),linkage:2,
+                explicit_initializer:true,thread_local:true,local_to_function:true},
+            GlobalVariable{symbol:SymbolId(3),linkage:3,
+                explicit_initializer:false,thread_local:true,local_to_function:false},
+        ]);
+        il.local_variables.push(LocalVariable{
+            routine:SymbolId(1),scope:0,symbol:SymbolId(2),ty:crate::TypeId(1),
+            storage_class:2,compiler_generated:false,static_storage:true,
+            structured_binding:false,handler_parameter:false,cleanup:None,
+        });
+        il.static_local_owners.push(StaticLocalOwner{
+            routine:SymbolId(1),symbol:SymbolId(2),
+        });
+        let local=checked_global_storage(&il,SymbolId(2)).unwrap();
+        assert!(local.local_static && local.tls && local.linkage==2);
+        assert_eq!(local.name,"edg_static_local_1_2_");
+        let tls=checked_global_storage(&il,SymbolId(3)).unwrap();
+        assert!(!tls.local_static && tls.tls && tls.linkage==3);
+        assert_eq!(tls.name,"exported_tls");
+
+        let mut missing=il.clone();
+        missing.static_local_owners.clear();
+        assert!(checked_global_storage(&missing,SymbolId(2)).is_err());
+        let mut external=il.clone();
+        external.global_variables[0].linkage=3;
+        assert!(checked_global_storage(&external,SymbolId(2)).is_err());
+        let mut duplicate=il.clone();
+        duplicate.global_variables.push(duplicate.global_variables[0].clone());
+        assert!(checked_global_storage(&duplicate,SymbolId(2)).is_err());
+        let mut two_owners=il.clone();
+        two_owners.static_local_owners.push(two_owners.static_local_owners[0].clone());
+        assert!(checked_global_storage(&two_owners,SymbolId(2)).is_err());
+        let mut automatic=il.clone();
+        automatic.local_variables[0].static_storage=false;
+        assert!(checked_global_storage(&automatic,SymbolId(2)).is_err());
     }
 }
 
