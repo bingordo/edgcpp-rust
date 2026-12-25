@@ -5655,6 +5655,21 @@ extern "C" unsigned edgcpp_codegen_kind(unsigned category, unsigned value)
     if (value == static_cast<unsigned>(enk_field)) return 5;
     // Named C routine designators are values (function addresses), not data.
     if (value == static_cast<unsigned>(enk_routine)) return 6;
+    // Retained layout/type/selection/temporary forms. The size family is
+    // kept distinct here (variant family 4 still certifies shared metadata
+    // shape) so consumers never substitute sizeof for datasizeof/alignof.
+    if (value == static_cast<unsigned>(enk_sizeof)) return 7;
+    if (value == static_cast<unsigned>(enk_datasizeof)) return 8;
+    if (value == static_cast<unsigned>(enk_alignof)) return 9;
+    if (value == static_cast<unsigned>(enk_type_operand)) return 10;
+    if (value == static_cast<unsigned>(enk_builtin_operation)) return 11;
+    if (value == static_cast<unsigned>(enk_c11_generic)) return 12;
+#if BUILTIN_FUNCTIONS_ENABLED
+    if (value == static_cast<unsigned>(enk_builtin_choose_expr)) return 13;
+#endif
+    if (value == static_cast<unsigned>(enk_temp_init)) return 14;
+    if (value == static_cast<unsigned>(enk_initializer)) return 15;
+    if (value == static_cast<unsigned>(enk_lambda)) return 16;
   } else if (category == 3) {
     if (value == static_cast<unsigned>(eok_add)) return 1;
     if (value == static_cast<unsigned>(eok_subtract)) return 2;
@@ -5844,6 +5859,11 @@ extern "C" unsigned edgcpp_codegen_kind(unsigned category, unsigned value)
     if (value == static_cast<unsigned>(fk_float80)) return 2;
     if (value == static_cast<unsigned>(fk_float128) ||
         value == static_cast<unsigned>(fk_std_float128)) return 3;
+  } else if (category == 12) {
+    // Only builtin operations with an executable source-owned lowering are
+    // normalized; everything else stays unclassified and fails closed.
+    if (value == static_cast<unsigned>(bok_builtin_addressof)) return 1;
+    if (value == static_cast<unsigned>(bok_offsetof)) return 2;
   }
   return 0;
 }
