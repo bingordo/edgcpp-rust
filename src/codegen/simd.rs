@@ -264,9 +264,12 @@ impl<'a> TypeSystem<'a> {
                 bytes as u32
             }
             5 => {
-                if def.related_role != Some(1) || def.related.is_none() {
+                if def.related_role != Some(1) {
                     return Err(reject("pointer lacks native pointee relation"));
                 }
+                let pointee = def.related
+                    .ok_or_else(|| reject("pointer lacks native pointee relation"))?;
+                let _ = self.canonical(pointee)?;
                 if layout.bytes != 8 || layout.alignment != 8 {
                     return Err(reject("pointer layout is not x86-64 SysV"));
                 }
@@ -287,14 +290,16 @@ impl<'a> TypeSystem<'a> {
                 }
                 layout.bytes as u32
             }
-            7 => {
-                let complex = self.complex_type(canonical)?
-                    .ok_or_else(|| reject("unsupported record type in complex/vector module"))?;
-                if layout.bytes != u64::from(complex.bytes()) ||
-                    layout.alignment != u64::from(complex.alignment()) {
-                    return Err(reject("lowered complex layout mismatch"));
+            7 | 9 => {
+                if kind == 7 {
+                    if let Some(complex) = self.complex_type(canonical)? {
+                        if layout.bytes != u64::from(complex.bytes()) ||
+                            layout.alignment != u64::from(complex.alignment()) {
+                            return Err(reject("lowered complex layout mismatch"));
+                        }
+                    }
                 }
-                complex.bytes()
+                self.checked_record_layout(canonical, kind, layout, visiting)?
             }
             6 => {
                 if def.related_role != Some(2) {
@@ -325,6 +330,94 @@ impl<'a> TypeSystem<'a> {
         visiting.remove(&canonical);
         self.sizes.borrow_mut().insert(canonical, size);
         Ok(size)
+    }
+
+    fn checked_record_layout(
+        &self, canonical: crate::TypeId, kind: u32,
+        layout: &crate::TypeObjectSize, visiting: &mut HashSet<crate::TypeId>,
+    ) -> Result<u32, CodegenError> {
+        let is_union = kind == 9;
+        if !crate::limits::native_object_size_fits(layout.bytes) {
+            return Err(reject("record has invalid native object size"));
+        }
+        if layout.alignment == 0 || !layout.alignment.is_power_of_two() {
+            return Err(reject("record has invalid native alignment"));
+        }
+        if layout.bytes % layout.alignment != 0 {
+            return Err(reject("record size is not a multiple of native alignment"));
+        }
+        let fields = self.fields.get(&canonical)
+            .ok_or_else(|| reject("record has no native fields"))?;
+        let mut previous_end_bit = 0u128;
+        for (index, field) in fields.iter().enumerate() {
+            if field.position != index as u32 {
+                return Err(reject("record field positions are not contiguous"));
+            }
+            let field_ty = self.canonical(field.ty)?;
+            let field_def = self.types.get(&field_ty)
+                .ok_or_else(|| reject("record field type missing"))?;
+            let field_kind = semantic(4, field_def.kind);
+            let is_bitfield = field.bit_width != 0 || field.bit_offset != 0 ||
+                (field.name.is_empty() && field_kind == 1);
+            if field.name.is_empty() && !is_bitfield {
+                return Err(reject("anonymous/unnamed non-bitfield record member unsupported"));
+            }
+            let width = self.checked_size(field_ty, visiting)?;
+            let (end, bit_start, bit_end) = if is_bitfield {
+                if field_kind != 1 {
+                    return Err(reject("bitfield must have an integer type"));
+                }
+                let info = self.integers.get(&field_ty)
+                    .ok_or_else(|| reject("bitfield lacks EDG integer type"))?;
+                if !matches!(info.bits, 8 | 16 | 32 | 64) {
+                    return Err(reject("unsupported native bitfield width"));
+                }
+                if field.bit_width == 0 {
+                    if !field.name.is_empty() {
+                        return Err(reject("named zero-width bitfield unsupported"));
+                    }
+                    let bit_start = u128::from(field.byte_offset) * 8
+                        + u128::from(field.bit_offset);
+                    (field.byte_offset, bit_start, bit_start)
+                } else {
+                    let total_bits = field.bit_offset.checked_add(field.bit_width)
+                        .ok_or_else(|| reject("native bitfield width/position overflow"))?;
+                    if field.bit_width > u32::from(info.bits) ||
+                        field.bit_offset >= 8 || total_bits > 64 {
+                        return Err(reject("unsupported native bitfield width/position"));
+                    }
+                    let byte_count = u64::from(total_bits.div_ceil(8));
+                    let end = field.byte_offset.checked_add(byte_count)
+                        .ok_or_else(|| reject("bitfield byte range overflows"))?;
+                    let bit_start = u128::from(field.byte_offset) * 8
+                        + u128::from(field.bit_offset);
+                    let bit_end = bit_start + u128::from(field.bit_width);
+                    (end, bit_start, bit_end)
+                }
+            } else {
+                if !matches!(field_kind, 0 | 1 | 5 | 6 | 7 | 9 | 10) {
+                    return Err(reject("unsupported record field kind"));
+                }
+                let end = field.byte_offset.checked_add(u64::from(width))
+                    .ok_or_else(|| reject("record field offset overflows"))?;
+                (end, u128::from(field.byte_offset) * 8, u128::from(end) * 8)
+            };
+            if is_union {
+                if field.byte_offset != 0 {
+                    return Err(reject("nonzero union member offset unsupported"));
+                }
+            } else {
+                if bit_start < previous_end_bit {
+                    return Err(reject("record fields overlap outside union"));
+                }
+                previous_end_bit = bit_end;
+            }
+            if end > layout.bytes || bit_end > u128::from(layout.bytes) * 8 {
+                return Err(reject("record field exceeds native EDG object size"));
+            }
+        }
+        u32::try_from(layout.bytes)
+            .map_err(|_| reject("record size not representable"))
     }
 
     fn size(&self, ty: crate::TypeId) -> Result<u32, CodegenError> {
@@ -509,6 +602,22 @@ impl<'a> TypeSystem<'a> {
 
     fn classify(&self, ty: crate::TypeId) -> Result<SimdType, CodegenError> {
         self.classify_inner(ty, &mut HashSet::new())
+    }
+
+    fn checked_record_fields(&self, owner: crate::TypeId)
+        -> Result<Vec<&'a crate::RecordField>, CodegenError>
+    {
+        let canonical = self.canonical(owner)?;
+        let def = self.types.get(&canonical)
+            .ok_or_else(|| reject(format!("missing EDG type {}", canonical.0)))?;
+        if !matches!(semantic(4, def.kind), 7 | 9) {
+            return Err(reject("offsetof selection requires a record or union type"));
+        }
+        self.checked_size(canonical, &mut HashSet::new())?;
+        let mut fields = self.fields.get(&canonical).cloned()
+            .ok_or_else(|| reject("record has no native fields"))?;
+        fields.sort_by_key(|field| field.position);
+        Ok(fields)
     }
 
     fn field(&self, owner: crate::TypeId, symbol: crate::SymbolId)
@@ -1837,6 +1946,238 @@ fn lower_vector_operand(
     Ok(value)
 }
 
+struct OffsetofPlan {
+    constant: i64,
+    terms: Vec<(ExpressionId, i64)>,
+}
+
+impl OffsetofPlan {
+    fn new() -> Self {
+        Self { constant: 0, terms: Vec::new() }
+    }
+    fn add_constant(&mut self, delta: i64) {
+        self.constant = self.constant.wrapping_add(delta);
+    }
+    fn add_term(&mut self, index: ExpressionId, stride: i64) {
+        self.terms.push((index, stride));
+    }
+}
+
+fn offsetof_field(
+    ts: &TypeSystem<'_>, graph: &Graph,
+    owner: crate::TypeId, member: ExpressionId,
+) -> Result<(crate::TypeId, i64), CodegenError> {
+    let symbol = super::cfg::offsetof_field_designator(graph, member)?;
+    let fields = ts.checked_record_fields(owner)?;
+    let (field, offset) = super::cfg::offsetof_record_field(fields, symbol)?;
+    Ok((field.ty, offset))
+}
+
+fn offsetof_lvalue(
+    il: &Il, ts: &TypeSystem<'_>, graph: &Graph, id: ExpressionId,
+    root: crate::TypeId, plan: &mut OffsetofPlan,
+) -> Result<crate::TypeId, CodegenError> {
+    let node = graph.expression(id)
+        .ok_or_else(|| reject("missing offsetof selector lvalue"))?;
+    let result_ty = ts.canonical(expression_type_id(graph, id)?)?;
+    if semantic(2, node.data.kind) != 3 {
+        return Err(reject("offsetof selector must be a field/subscript lvalue"));
+    }
+    let op = node.data.operator.map(|op| semantic(3, op)).unwrap_or(0);
+    match op {
+        11 | 57 if node.operands.len() == 1 => {
+            let ty = offsetof_lvalue(
+                il, ts, graph, node.operands[0], root, plan)?;
+            if ts.canonical(ty)? != result_ty {
+                return Err(reject("offsetof lvalue adjustment changes its type"));
+            }
+            Ok(ty)
+        }
+        44 if node.operands.len() == 1 => {
+            let ty = offsetof_pointer(il, ts, graph, node.operands[0], root, plan)?;
+            if ts.canonical(ty)? != result_ty {
+                return Err(reject("offsetof indirection disagrees with its selection type"));
+            }
+            Ok(ty)
+        }
+        52 if node.operands.len() == 2 => {
+            let base_ty = offsetof_lvalue(
+                il, ts, graph, node.operands[0], root, plan)?;
+            let (field_ty, delta) = offsetof_field(
+                ts, graph, base_ty, node.operands[1])?;
+            if ts.canonical(field_ty)? != result_ty {
+                return Err(reject("offsetof field selection disagrees with record layout"));
+            }
+            plan.add_constant(delta);
+            Ok(field_ty)
+        }
+        53 if node.operands.len() == 2 => {
+            let base_ty = offsetof_pointer(
+                il, ts, graph, node.operands[0], root, plan)?;
+            let (field_ty, delta) = offsetof_field(
+                ts, graph, base_ty, node.operands[1])?;
+            if ts.canonical(field_ty)? != result_ty {
+                return Err(reject("offsetof field selection disagrees with record layout"));
+            }
+            plan.add_constant(delta);
+            Ok(field_ty)
+        }
+        45 if node.operands.len() == 2 => {
+            let element_ty = offsetof_pointer(
+                il, ts, graph, node.operands[0], root, plan)?;
+            if ts.canonical(element_ty)? != result_ty {
+                return Err(reject("offsetof subscript disagrees with its element type"));
+            }
+            let stride = i64::from(ts.size(element_ty)?);
+            let index = node.operands[1];
+            let index_node = graph.expression(index)
+                .ok_or_else(|| reject("offsetof subscript index missing"))?;
+            let index_ty = ts.canonical(expression_type_id(graph, index)?)?;
+            let index_def = ts.types.get(&index_ty)
+                .ok_or_else(|| reject("offsetof subscript index type missing"))?;
+            if semantic(4, index_def.kind) != 1 {
+                return Err(reject("offsetof subscript index is not an integer"));
+            }
+            let index_info = ts.integers.get(&index_ty)
+                .ok_or_else(|| reject(
+                    "offsetof subscript index lacks native integer metadata"))?;
+            if !matches!(index_info.bits, 8 | 16 | 32 | 64) {
+                return Err(reject("offsetof subscript index has unsupported width"));
+            }
+            if semantic(2, index_node.data.kind) == 1 &&
+                index_node.operands.is_empty() && index_node.data.operator.is_none() {
+                if let Some(raw) = index_node.data.constant_integer {
+                    plan.add_constant(raw.wrapping_mul(stride));
+                    return Ok(element_ty);
+                }
+            }
+            plan.add_term(index, stride);
+            Ok(element_ty)
+        }
+        _ => Err(reject("unsupported offsetof selector lvalue")),
+    }
+}
+
+fn offsetof_pointer(
+    il: &Il, ts: &TypeSystem<'_>, graph: &Graph, id: ExpressionId,
+    root: crate::TypeId, plan: &mut OffsetofPlan,
+) -> Result<crate::TypeId, CodegenError> {
+    let node = graph.expression(id)
+        .ok_or_else(|| reject("missing offsetof pointer expression"))?;
+    let result_ty = ts.canonical(expression_type_id(graph, id)?)?;
+    if semantic(2, node.data.kind) == 1 {
+        if !node.operands.is_empty() || node.data.operator.is_some() ||
+            node.data.constant_integer != Some(0) {
+            return Err(reject("offsetof base requires a null pointer constant"));
+        }
+        let pointee = super::cfg::offsetof_pointer_element_type(il, result_ty)?;
+        if ts.canonical(pointee)? != ts.canonical(root)? {
+            return Err(reject("offsetof dummy base pointer disagrees with type operand"));
+        }
+        return Ok(pointee);
+    }
+    if semantic(2, node.data.kind) != 3 {
+        return Err(reject("offsetof selection requires a pointer or lvalue"));
+    }
+    let op = node.data.operator.map(|op| semantic(3, op)).unwrap_or(0);
+    match op {
+        11 | 57 if node.operands.len() == 1 => {
+            let ty = offsetof_pointer(il, ts, graph, node.operands[0], root, plan)?;
+            if ts.canonical(ty)? != result_ty {
+                return Err(reject("offsetof pointer adjustment type disagrees"));
+            }
+            Ok(ty)
+        }
+        46 if node.operands.len() == 1 => {
+            let array_ty = offsetof_lvalue(
+                il, ts, graph, node.operands[0], root, plan)?;
+            let array_ty = ts.canonical(array_ty)?;
+            let def = ts.types.get(&array_ty)
+                .ok_or_else(|| reject("offsetof array type missing definition"))?;
+            if semantic(4, def.kind) != 6 || def.related_role != Some(2) {
+                return Err(reject("offsetof array-to-pointer requires an array lvalue"));
+            }
+            let element = ts.canonical(def.related
+                .ok_or_else(|| reject("offsetof array lacks element type"))?)?;
+            let pointee = super::cfg::offsetof_pointer_element_type(il, result_ty)?;
+            if ts.canonical(pointee)? != element {
+                return Err(reject("offsetof array-to-pointer target disagrees"));
+            }
+            Ok(element)
+        }
+        _ => Err(reject("unsupported offsetof pointer expression")),
+    }
+}
+
+fn plan_offsetof_expression(
+    il: &Il, ts: &TypeSystem<'_>, graph: &Graph,
+    variants: &StatementVariantMap<'_>,
+    node: &crate::graph::ExpressionNode,
+) -> Result<(OffsetofPlan, IntType), CodegenError> {
+    if node.operands.len() != 2 {
+        return Err(reject("retained offsetof requires exactly two operands"));
+    }
+    let type_operand = node.operands[0];
+    let type_node = graph.expression(type_operand)
+        .ok_or_else(|| reject("retained offsetof type operand missing"))?;
+    if semantic(2, type_node.data.kind) != 10 || !type_node.operands.is_empty() {
+        return Err(reject("retained offsetof first operand must be a type operand"));
+    }
+    let variant = builtin_variant(variants, type_node)?;
+    let crate::NativeExpressionPayload::TypeOperand(Some(base)) = &variant.payload else {
+        return Err(reject("retained offsetof type operand lacks a native type"));
+    };
+    let base = ts.canonical(*base)?;
+    let def = ts.types.get(&base)
+        .ok_or_else(|| reject("retained offsetof base type missing definition"))?;
+    if !matches!(semantic(4, def.kind), 7 | 9) {
+        return Err(reject("retained offsetof base is not a struct or union"));
+    }
+    let result_ty = ts.classify(node.data.type_id
+        .ok_or_else(|| reject("retained offsetof lacks result type"))?)?;
+    let SimdType::Int(output) = result_ty else {
+        return Err(reject("retained offsetof result is not an integer"));
+    };
+    if output.bits != 64 || output.is_bool {
+        return Err(reject("retained offsetof result is not a 64-bit integer"));
+    }
+    let mut plan = OffsetofPlan::new();
+    let _ = offsetof_lvalue(il, ts, graph, node.operands[1], base, &mut plan)?;
+    Ok((plan, output))
+}
+
+fn lower_offsetof_expression(
+    ctx: &mut FnCtx<'_>, fb: &mut FunctionBuilder<'_>,
+    node: &crate::graph::ExpressionNode,
+) -> Result<SimdValue, CodegenError> {
+    let (plan, output) = plan_offsetof_expression(
+        ctx.il, ctx.ts, ctx.graph, ctx.variants, node)?;
+    let mut dynamic: Option<Value> = None;
+    for (index, stride) in plan.terms {
+        let index_value = lower_expr(ctx, fb, index)?;
+        let SimdValue::Int { value: index_value, .. } = index_value else {
+            return Err(reject("offsetof subscript index is not an integer"));
+        };
+        let term = if stride == 1 { index_value } else {
+            let stride_value = fb.ins().iconst(types::I64, stride);
+            fb.ins().imul(index_value, stride_value)
+        };
+        dynamic = Some(match dynamic {
+            None => term,
+            Some(previous) => fb.ins().iadd(previous, term),
+        });
+    }
+    let value = match (dynamic, plan.constant) {
+        (None, constant) => fb.ins().iconst(types::I64, constant),
+        (Some(dynamic), 0) => dynamic,
+        (Some(dynamic), constant) => {
+            let constant = fb.ins().iconst(types::I64, constant);
+            fb.ins().iadd(dynamic, constant)
+        }
+    };
+    Ok(SimdValue::Int { value, ty: output })
+}
+
 fn lower_builtin_operation(
     ctx: &mut FnCtx<'_>, fb: &mut FunctionBuilder<'_>, _id: ExpressionId,
     node: &crate::graph::ExpressionNode,
@@ -1865,7 +2206,7 @@ fn lower_builtin_operation(
         return Ok(SimdValue::Pointer { value: lv.address });
     }
     if kind == 2 {
-        return Err(reject("retained builtin offsetof unsupported in complex/vector module"));
+        return lower_offsetof_expression(ctx, fb, node);
     }
     if !matches!(kind, 3 | 4 | 5) {
         return Err(reject(format!("unsupported native builtin operation {raw}")));
@@ -1970,6 +2311,13 @@ fn lower_constant(ctx: &mut FnCtx<'_>, fb: &mut FunctionBuilder<'_>,
                 _ => return Err(reject("float constant width/type mismatch")),
             };
             Ok(SimdValue::Float { value, ty })
+        }
+        SimdType::Pointer(_) => {
+            if node.data.constant_integer != Some(0) {
+                return Err(reject("pointer constant is not a null pointer"));
+            }
+            let value = fb.ins().iconst(types::I64, 0);
+            Ok(SimdValue::Pointer { value })
         }
         _ => Err(reject("unsupported constant type in complex/vector module")),
     }
@@ -3279,6 +3627,10 @@ mod tests {
         (0..256).find(|&k| semantic(12, k) == semantic_id)
             .expect("native builtin-operation kind")
     }
+    fn raw_op(semantic_id: u32) -> u32 {
+        (0..4096).find(|&k| semantic(3, k) == semantic_id)
+            .expect("native operator kind")
+    }
     fn vector_builtin_il() -> Il {
         let mut il = sample_il();
         il.types.extend([
@@ -3579,6 +3931,557 @@ mod tests {
         il.native_expression_variants.push(extra);
         assert!(plan_builtin(&il, &g).is_err());
     }
+
+    fn vector_record_il() -> Il {
+        let mut il = vector_builtin_il();
+        il.types.push(TypeDef {
+            id: TypeId(20), kind: kind(7), related_role: None, related: None,
+        });
+        il.type_object_sizes.push(TypeObjectSize {
+            owner: TypeId(20), bytes: 32, alignment: 16,
+        });
+        il.record_fields.extend([
+            RecordField {
+                owner: TypeId(20), position: 0, ty: TypeId(10), name: "x".into(),
+                symbol: SymbolId(100), byte_offset: 0, bit_offset: 0, bit_width: 0,
+            },
+            RecordField {
+                owner: TypeId(20), position: 1, ty: TypeId(7), name: "v".into(),
+                symbol: SymbolId(101), byte_offset: 16, bit_offset: 0, bit_width: 0,
+            },
+        ]);
+        il
+    }
+
+    #[test]
+    fn checked_record_layouts_cover_vector_union_and_complex_fields() {
+        let il = sample_il();
+        let ts = TypeSystem::new(&il);
+        let complex = ts.checked_record_fields(TypeId(4)).unwrap();
+        assert_eq!(complex.len(), 1);
+        assert_eq!(complex[0].name, "_Vals");
+        assert_eq!(ts.size(TypeId(4)).unwrap(), 16);
+
+        let il = vector_record_il();
+        let ts = TypeSystem::new(&il);
+        let fields = ts.checked_record_fields(TypeId(20)).unwrap();
+        assert_eq!(fields.iter().map(|f| (f.symbol, f.byte_offset)).collect::<Vec<_>>(),
+                   vec![(SymbolId(100), 0), (SymbolId(101), 16)]);
+        assert_eq!(ts.size(TypeId(20)).unwrap(), 32);
+        let (field, offset) = super::super::cfg::offsetof_record_field(
+            fields, SymbolId(101)).unwrap();
+        assert_eq!(field.ty, TypeId(7));
+        assert_eq!(offset, 16);
+
+        let mut union_il = il.clone();
+        union_il.types.push(TypeDef {
+            id: TypeId(21), kind: kind(9), related_role: None, related: None,
+        });
+        union_il.type_object_sizes.push(TypeObjectSize {
+            owner: TypeId(21), bytes: 16, alignment: 16,
+        });
+        union_il.record_fields.extend([
+            RecordField {
+                owner: TypeId(21), position: 0, ty: TypeId(10), name: "x".into(),
+                symbol: SymbolId(200), byte_offset: 0, bit_offset: 0, bit_width: 0,
+            },
+            RecordField {
+                owner: TypeId(21), position: 1, ty: TypeId(7), name: "v".into(),
+                symbol: SymbolId(201), byte_offset: 0, bit_offset: 0, bit_width: 0,
+            },
+        ]);
+        let ts = TypeSystem::new(&union_il);
+        assert_eq!(ts.checked_record_fields(TypeId(21)).unwrap().len(), 2);
+        assert_eq!(ts.size(TypeId(21)).unwrap(), 16);
+    }
+
+    #[test]
+    fn checked_record_layouts_reject_invalid_layouts_and_bitfields() {
+        let il = vector_record_il();
+        let mut overflow = il.clone();
+        overflow.record_fields.iter_mut()
+            .find(|f| f.owner == TypeId(20) && f.symbol == SymbolId(101))
+            .unwrap().byte_offset = 24;
+        assert!(TypeSystem::new(&overflow).checked_record_fields(TypeId(20)).is_err());
+
+        let mut overlap = il.clone();
+        overlap.record_fields.iter_mut()
+            .find(|f| f.owner == TypeId(20) && f.symbol == SymbolId(101))
+            .unwrap().byte_offset = 4;
+        assert!(TypeSystem::new(&overlap).checked_record_fields(TypeId(20)).is_err());
+
+        let mut gap = il.clone();
+        gap.record_fields.iter_mut()
+            .find(|f| f.owner == TypeId(20) && f.symbol == SymbolId(101))
+            .unwrap().position = 2;
+        assert!(TypeSystem::new(&gap).checked_record_fields(TypeId(20)).is_err());
+
+        let mut missing_layout = il.clone();
+        missing_layout.type_object_sizes.retain(|layout| layout.owner != TypeId(20));
+        assert!(TypeSystem::new(&missing_layout)
+            .checked_record_fields(TypeId(20)).is_err());
+
+        let mut bad_vector_layout = il.clone();
+        bad_vector_layout.type_object_sizes.iter_mut()
+            .find(|layout| layout.owner == TypeId(7)).unwrap().alignment = 8;
+        assert!(TypeSystem::new(&bad_vector_layout)
+            .checked_record_fields(TypeId(20)).is_err());
+
+        let mut bad_union = il.clone();
+        bad_union.types.push(TypeDef {
+            id: TypeId(21), kind: kind(9), related_role: None, related: None,
+        });
+        bad_union.type_object_sizes.push(TypeObjectSize {
+            owner: TypeId(21), bytes: 16, alignment: 8,
+        });
+        bad_union.record_fields.extend([
+            RecordField {
+                owner: TypeId(21), position: 0, ty: TypeId(10), name: "x".into(),
+                symbol: SymbolId(200), byte_offset: 0, bit_offset: 0, bit_width: 0,
+            },
+            RecordField {
+                owner: TypeId(21), position: 1, ty: TypeId(7), name: "v".into(),
+                symbol: SymbolId(201), byte_offset: 0, bit_offset: 0, bit_width: 0,
+            },
+        ]);
+        let shifted = {
+            let mut shifted = bad_union.clone();
+            shifted.record_fields.last_mut().unwrap().byte_offset = 8;
+            shifted
+        };
+        assert!(TypeSystem::new(&shifted).checked_record_fields(TypeId(21)).is_err());
+
+        let mut bitfield = il.clone();
+        bitfield.record_fields.iter_mut()
+            .find(|f| f.owner == TypeId(20) && f.symbol == SymbolId(100))
+            .unwrap().bit_width = 1;
+        let ts = TypeSystem::new(&bitfield);
+        let fields = ts.checked_record_fields(TypeId(20)).unwrap();
+        assert!(super::super::cfg::offsetof_record_field(fields, SymbolId(100)).is_err());
+
+        let mut unnamed = il.clone();
+        unnamed.record_fields.iter_mut()
+            .find(|f| f.owner == TypeId(20) && f.symbol == SymbolId(100))
+            .unwrap().name.clear();
+        let ts = TypeSystem::new(&unnamed);
+        let fields = ts.checked_record_fields(TypeId(20)).unwrap();
+        assert!(super::super::cfg::offsetof_record_field(fields, SymbolId(100)).is_err());
+    }
+
+    fn offsetof_il() -> Il {
+        let mut il = vector_builtin_il();
+        il.types.extend([
+            TypeDef { id: TypeId(20), kind: kind(7), related_role: None, related: None },
+            TypeDef { id: TypeId(21), kind: kind(7), related_role: None, related: None },
+            TypeDef { id: TypeId(22), kind: kind(9), related_role: None, related: None },
+            TypeDef { id: TypeId(23), kind: kind(7), related_role: None, related: None },
+            TypeDef { id: TypeId(30), kind: kind(6), related_role: Some(2),
+                related: Some(TypeId(1)) },
+            TypeDef { id: TypeId(31), kind: kind(6), related_role: Some(2),
+                related: Some(TypeId(7)) },
+            TypeDef { id: TypeId(32), kind: kind(5), related_role: Some(1),
+                related: Some(TypeId(20)) },
+            TypeDef { id: TypeId(33), kind: kind(5), related_role: Some(1),
+                related: Some(TypeId(1)) },
+            TypeDef { id: TypeId(34), kind: kind(5), related_role: Some(1),
+                related: Some(TypeId(21)) },
+            TypeDef { id: TypeId(35), kind: kind(5), related_role: Some(1),
+                related: Some(TypeId(22)) },
+            TypeDef { id: TypeId(36), kind: kind(5), related_role: Some(1),
+                related: Some(TypeId(7)) },
+            TypeDef { id: TypeId(37), kind: kind(5), related_role: Some(1),
+                related: Some(TypeId(23)) },
+        ]);
+        il.type_object_sizes.extend([
+            TypeObjectSize { owner: TypeId(20), bytes: 80, alignment: 16 },
+            TypeObjectSize { owner: TypeId(21), bytes: 96, alignment: 16 },
+            TypeObjectSize { owner: TypeId(22), bytes: 16, alignment: 16 },
+            TypeObjectSize { owner: TypeId(23), bytes: 24, alignment: 8 },
+            TypeObjectSize { owner: TypeId(30), bytes: 16, alignment: 4 },
+            TypeObjectSize { owner: TypeId(31), bytes: 32, alignment: 16 },
+            TypeObjectSize { owner: TypeId(32), bytes: 8, alignment: 8 },
+            TypeObjectSize { owner: TypeId(33), bytes: 8, alignment: 8 },
+            TypeObjectSize { owner: TypeId(34), bytes: 8, alignment: 8 },
+            TypeObjectSize { owner: TypeId(35), bytes: 8, alignment: 8 },
+            TypeObjectSize { owner: TypeId(36), bytes: 8, alignment: 8 },
+            TypeObjectSize { owner: TypeId(37), bytes: 8, alignment: 8 },
+        ]);
+        il.array_bounds.extend([
+            ArrayBound { array: TypeId(30), elements: 4 },
+            ArrayBound { array: TypeId(31), elements: 2 },
+        ]);
+        il.record_fields.extend([
+            RecordField { owner: TypeId(20), position: 0, ty: TypeId(10),
+                name: "x".into(), symbol: SymbolId(100),
+                byte_offset: 0, bit_offset: 0, bit_width: 0 },
+            RecordField { owner: TypeId(20), position: 1, ty: TypeId(7),
+                name: "v".into(), symbol: SymbolId(101),
+                byte_offset: 16, bit_offset: 0, bit_width: 0 },
+            RecordField { owner: TypeId(20), position: 2, ty: TypeId(30),
+                name: "arr".into(), symbol: SymbolId(102),
+                byte_offset: 32, bit_offset: 0, bit_width: 0 },
+            RecordField { owner: TypeId(20), position: 3, ty: TypeId(31),
+                name: "varr".into(), symbol: SymbolId(103),
+                byte_offset: 48, bit_offset: 0, bit_width: 0 },
+            RecordField { owner: TypeId(21), position: 0, ty: TypeId(9),
+                name: "pad".into(), symbol: SymbolId(200),
+                byte_offset: 0, bit_offset: 0, bit_width: 0 },
+            RecordField { owner: TypeId(21), position: 1, ty: TypeId(20),
+                name: "inner".into(), symbol: SymbolId(201),
+                byte_offset: 16, bit_offset: 0, bit_width: 0 },
+            RecordField { owner: TypeId(22), position: 0, ty: TypeId(10),
+                name: "l".into(), symbol: SymbolId(300),
+                byte_offset: 0, bit_offset: 0, bit_width: 0 },
+            RecordField { owner: TypeId(22), position: 1, ty: TypeId(7),
+                name: "v".into(), symbol: SymbolId(301),
+                byte_offset: 0, bit_offset: 0, bit_width: 0 },
+            RecordField { owner: TypeId(23), position: 0, ty: TypeId(9),
+                name: "pad".into(), symbol: SymbolId(400),
+                byte_offset: 0, bit_offset: 0, bit_width: 0 },
+            RecordField { owner: TypeId(23), position: 1, ty: TypeId(4),
+                name: "z".into(), symbol: SymbolId(401),
+                byte_offset: 8, bit_offset: 0, bit_width: 0 },
+        ]);
+        il
+    }
+
+    fn lvalue_node(
+        path: &str, ty: TypeId, op: u32, operands: Vec<usize>,
+    ) -> crate::graph::ExpressionNode {
+        let mut n = node(path, raw_expr(3), ty, None, operands);
+        n.data.operator = Some(raw_op(op));
+        n
+    }
+
+    fn field_designator(
+        path: &str, ty: TypeId, symbol: u32,
+    ) -> crate::graph::ExpressionNode {
+        let mut n = node(path, raw_expr(5), ty, None, vec![]);
+        n.data.symbol_id = Some(SymbolId(symbol));
+        n
+    }
+
+    fn null_pointer(path: &str, ty: TypeId) -> crate::graph::ExpressionNode {
+        node(path, raw_expr(1), ty, Some(0), vec![])
+    }
+
+    fn index_variable(
+        path: &str, ty: TypeId, symbol: u32,
+    ) -> crate::graph::ExpressionNode {
+        let mut n = node(path, raw_expr(2), ty, None, vec![]);
+        n.data.symbol_id = Some(SymbolId(symbol));
+        n
+    }
+
+    fn retained_offsetof_graph(
+        mut selector: Vec<crate::graph::ExpressionNode>,
+    ) -> Graph {
+        for child in &mut selector {
+            for operand in &mut child.operands {
+                operand.0 += 2;
+            }
+        }
+        let mut nodes = vec![
+            node("0", raw_expr(11), TypeId(10), None, vec![1, 2]),
+            node("0.0", raw_expr(10), TypeId(1), None, vec![]),
+        ];
+        nodes.extend(selector);
+        graph(nodes)
+    }
+
+    fn plan_retained_offsetof(
+        il: &Il, base: TypeId, selector: Vec<crate::graph::ExpressionNode>,
+    ) -> Result<(OffsetofPlan, IntType), CodegenError> {
+        let mut il = il.clone();
+        variant_at(&mut il, "0.0", raw_expr(10),
+            crate::NativeExpressionPayload::TypeOperand(Some(base)));
+        let graph = retained_offsetof_graph(selector);
+        let ts = TypeSystem::new(&il);
+        let variants = collect_statement_variants(&il);
+        plan_offsetof_expression(&il, &ts, &graph, &variants, &graph.expressions[0])
+    }
+
+    fn simple_field_selector(
+        owner_ty: TypeId, field_ty: TypeId, field_symbol: u32,
+        base_ptr_ty: TypeId,
+    ) -> Vec<crate::graph::ExpressionNode> {
+        vec![
+            lvalue_node("0.1", field_ty, 52, vec![1, 2]),
+            lvalue_node("0.1.0", owner_ty, 44, vec![3]),
+            field_designator("0.1.1", field_ty, field_symbol),
+            null_pointer("0.1.0.0", base_ptr_ty),
+        ]
+    }
+
+    fn arrow_field_selector(
+        field_ty: TypeId, field_symbol: u32, base_ptr_ty: TypeId,
+    ) -> Vec<crate::graph::ExpressionNode> {
+        vec![
+            lvalue_node("0.1", field_ty, 53, vec![1, 2]),
+            null_pointer("0.1.0", base_ptr_ty),
+            field_designator("0.1.1", field_ty, field_symbol),
+        ]
+    }
+
+    fn subscript_selector(
+        owner_ty: TypeId, base_ptr_ty: TypeId, array_ty: TypeId,
+        array_ptr_ty: TypeId, element_ty: TypeId, field_symbol: u32,
+        index: crate::graph::ExpressionNode,
+    ) -> Vec<crate::graph::ExpressionNode> {
+        vec![
+            lvalue_node("0.1", element_ty, 45, vec![1, 5]),
+            lvalue_node("0.1.0", array_ptr_ty, 46, vec![2]),
+            lvalue_node("0.1.0.0", array_ty, 52, vec![3, 4]),
+            lvalue_node("0.1.0.0.0", owner_ty, 44, vec![6]),
+            field_designator("0.1.0.0.1", array_ty, field_symbol),
+            index,
+            null_pointer("0.1.0.0.0.0", base_ptr_ty),
+        ]
+    }
+
+    fn nested_field_selector(
+        outer_ty: TypeId, outer_field_ty: TypeId, outer_symbol: u32,
+        inner_ty: TypeId, inner_symbol: u32, base_ptr_ty: TypeId,
+    ) -> Vec<crate::graph::ExpressionNode> {
+        vec![
+            lvalue_node("0.1", inner_ty, 52, vec![1, 4]),
+            lvalue_node("0.1.0", outer_field_ty, 52, vec![2, 5]),
+            lvalue_node("0.1.0.0", outer_ty, 44, vec![3]),
+            null_pointer("0.1.0.0.0", base_ptr_ty),
+            field_designator("0.1.1", inner_ty, inner_symbol),
+            field_designator("0.1.0.1", outer_field_ty, outer_symbol),
+        ]
+    }
+
+    #[test]
+    fn retained_offsetof_plan_resolves_field_array_and_subobject_paths() {
+        let il = offsetof_il();
+        let (plan, output) = plan_retained_offsetof(
+            &il, TypeId(20),
+            simple_field_selector(TypeId(20), TypeId(7), 101, TypeId(32)),
+        ).unwrap();
+        assert_eq!(plan.constant, 16);
+        assert!(plan.terms.is_empty());
+        assert_eq!(output.bits, 64);
+        assert!(output.signed);
+        assert!(!output.is_bool);
+
+        let (plan, _) = plan_retained_offsetof(
+            &il, TypeId(20),
+            arrow_field_selector(TypeId(7), 101, TypeId(32)),
+        ).unwrap();
+        assert_eq!(plan.constant, 16);
+        assert!(plan.terms.is_empty());
+
+        let (plan, _) = plan_retained_offsetof(
+            &il, TypeId(20),
+            vec![
+                lvalue_node("0.1", TypeId(7), 57, vec![1]),
+                lvalue_node("0.1.0", TypeId(7), 52, vec![2, 3]),
+                lvalue_node("0.1.0.0", TypeId(20), 44, vec![4]),
+                field_designator("0.1.0.1", TypeId(7), 101),
+                null_pointer("0.1.0.0.0", TypeId(32)),
+            ],
+        ).unwrap();
+        assert_eq!(plan.constant, 16);
+
+        let (plan, _) = plan_retained_offsetof(
+            &il, TypeId(21),
+            nested_field_selector(
+                TypeId(21), TypeId(20), 201, TypeId(7), 101, TypeId(34)),
+        ).unwrap();
+        assert_eq!(plan.constant, 32);
+
+        let (plan, _) = plan_retained_offsetof(
+            &il, TypeId(22),
+            simple_field_selector(TypeId(22), TypeId(7), 301, TypeId(35)),
+        ).unwrap();
+        assert_eq!(plan.constant, 0);
+
+        let (plan, _) = plan_retained_offsetof(
+            &il, TypeId(23),
+            simple_field_selector(TypeId(23), TypeId(4), 401, TypeId(37)),
+        ).unwrap();
+        assert_eq!(plan.constant, 8);
+
+        let (plan, _) = plan_retained_offsetof(
+            &il, TypeId(20),
+            subscript_selector(
+                TypeId(20), TypeId(32), TypeId(30), TypeId(33),
+                TypeId(1), 102,
+                node("0.1.1", raw_expr(1), TypeId(1), Some(2), vec![])),
+        ).unwrap();
+        assert_eq!(plan.constant, 40);
+        assert!(plan.terms.is_empty());
+
+        let (plan, _) = plan_retained_offsetof(
+            &il, TypeId(20),
+            subscript_selector(
+                TypeId(20), TypeId(32), TypeId(30), TypeId(33),
+                TypeId(1), 102, index_variable("0.1.1", TypeId(1), 42)),
+        ).unwrap();
+        assert_eq!(plan.constant, 32);
+        assert_eq!(plan.terms, vec![(ExpressionId(7), 4)]);
+
+        let (plan, _) = plan_retained_offsetof(
+            &il, TypeId(20),
+            subscript_selector(
+                TypeId(20), TypeId(32), TypeId(31), TypeId(36),
+                TypeId(7), 103, index_variable("0.1.1", TypeId(1), 42)),
+        ).unwrap();
+        assert_eq!(plan.constant, 48);
+        assert_eq!(plan.terms, vec![(ExpressionId(7), 16)]);
+    }
+
+    #[test]
+    fn retained_offsetof_plan_rejects_invalid_fields_layouts_and_indices() {
+        let il = offsetof_il();
+        assert!(plan_retained_offsetof(
+            &il, TypeId(20),
+            simple_field_selector(TypeId(20), TypeId(7), 999, TypeId(32)),
+        ).is_err());
+
+        let mut unnamed = il.clone();
+        unnamed.record_fields.iter_mut()
+            .find(|f| f.owner == TypeId(20) && f.symbol == SymbolId(100))
+            .unwrap().name.clear();
+        assert!(plan_retained_offsetof(
+            &unnamed, TypeId(20),
+            simple_field_selector(TypeId(20), TypeId(10), 100, TypeId(32)),
+        ).is_err());
+
+        let mut bitfield = il.clone();
+        bitfield.record_fields.iter_mut()
+            .find(|f| f.owner == TypeId(20) && f.symbol == SymbolId(100))
+            .unwrap().bit_width = 2;
+        assert!(plan_retained_offsetof(
+            &bitfield, TypeId(20),
+            simple_field_selector(TypeId(20), TypeId(10), 100, TypeId(32)),
+        ).is_err());
+
+        let mut overflow = il.clone();
+        overflow.record_fields.iter_mut()
+            .find(|f| f.owner == TypeId(20) && f.symbol == SymbolId(101))
+            .unwrap().byte_offset = 96;
+        assert!(plan_retained_offsetof(
+            &overflow, TypeId(20),
+            simple_field_selector(TypeId(20), TypeId(7), 101, TypeId(32)),
+        ).is_err());
+
+        let mut missing_layout = il.clone();
+        missing_layout.type_object_sizes.retain(|l| l.owner != TypeId(20));
+        assert!(plan_retained_offsetof(
+            &missing_layout, TypeId(20),
+            simple_field_selector(TypeId(20), TypeId(7), 101, TypeId(32)),
+        ).is_err());
+
+        assert!(plan_retained_offsetof(
+            &il, TypeId(20),
+            subscript_selector(
+                TypeId(20), TypeId(32), TypeId(30), TypeId(33),
+                TypeId(1), 102, index_variable("0.1.1", TypeId(7), 42)),
+        ).is_err());
+
+        let mut bad_base = simple_field_selector(TypeId(20), TypeId(7), 101, TypeId(32));
+        bad_base[3].data.constant_integer = Some(1);
+        assert!(plan_retained_offsetof(&il, TypeId(20), bad_base).is_err());
+
+        assert!(plan_retained_offsetof(
+            &il, TypeId(1),
+            simple_field_selector(TypeId(20), TypeId(7), 101, TypeId(32)),
+        ).is_err());
+
+        let graph = retained_offsetof_graph(
+            simple_field_selector(TypeId(20), TypeId(7), 101, TypeId(32)));
+        let ts = TypeSystem::new(&il);
+        let variants = collect_statement_variants(&il);
+        assert!(plan_offsetof_expression(
+            &il, &ts, &graph, &variants, &graph.expressions[0]).is_err());
+
+        let mut good_il = il.clone();
+        variant_at(&mut good_il, "0.0", raw_expr(10),
+            crate::NativeExpressionPayload::TypeOperand(Some(TypeId(20))));
+        let ts = TypeSystem::new(&good_il);
+        let variants = collect_statement_variants(&good_il);
+        let (plan, _) = plan_offsetof_expression(
+            &good_il, &ts, &graph, &variants, &graph.expressions[0]).unwrap();
+        assert_eq!(plan.constant, 16);
+        assert!(plan.terms.is_empty());
+        let mut wrong_result = graph.clone();
+        wrong_result.expressions[0].data.type_id = Some(TypeId(1));
+        assert!(plan_offsetof_expression(
+            &good_il, &ts, &wrong_result, &variants,
+            &wrong_result.expressions[0]).is_err());
+    }
+
+    #[test]
+    fn retained_offsetof_lowers_constant_and_dynamic_subscript_terms() {
+        let mut il = offsetof_il();
+        variant_at(&mut il, "0.0", raw_expr(10),
+            crate::NativeExpressionPayload::TypeOperand(Some(TypeId(20))));
+        let constant_graph = retained_offsetof_graph(
+            simple_field_selector(TypeId(20), TypeId(7), 101, TypeId(32)));
+        let dynamic_graph = retained_offsetof_graph(
+            subscript_selector(
+                TypeId(20), TypeId(32), TypeId(30), TypeId(33),
+                TypeId(1), 102, index_variable("0.1.1", TypeId(1), 42)));
+        let ts = TypeSystem::new(&il);
+        let variants = collect_statement_variants(&il);
+        let globals = HashMap::new();
+        let calls = HashMap::new();
+        let mut context =
+            cranelift_codegen::ir::Function::new();
+        let mut fb_context =
+            cranelift_frontend::FunctionBuilderContext::new();
+        let mut fb = cranelift_frontend::FunctionBuilder::new(
+            &mut context, &mut fb_context);
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        fb.seal_block(entry);
+        let integer = SimdType::Int(IntType {
+            bits: 32, signed: true, is_bool: false,
+        });
+        let slot = fb.create_sized_stack_slot(
+            StackSlotData::new(StackSlotKind::ExplicitSlot, 4, 2));
+        let mut params = HashMap::new();
+        params.insert(SymbolId(42), LocalSlot {
+            ty: integer,
+            slot,
+            bytes: 4,
+        });
+        let mut ctx = FnCtx {
+            il: &il,
+            ts: &ts,
+            graph: &constant_graph,
+            variants: &variants,
+            locals: HashMap::new(),
+            params,
+            globals: &globals,
+            calls: &calls,
+            global_values: HashMap::new(),
+            call_values: HashMap::new(),
+            result: SimdType::Int(IntType {
+                bits: 64, signed: true, is_bool: false,
+            }),
+            loops: Vec::new(),
+        };
+        let constant = lower_offsetof_expression(
+            &mut ctx, &mut fb, &constant_graph.expressions[0]).unwrap();
+        let SimdValue::Int { value, ty } = constant else {
+            panic!("offsetof result is not an integer");
+        };
+        assert_eq!(ty.bits, 64);
+        assert_eq!(fb.func.dfg.value_type(value), types::I64);
+
+        ctx.graph = &dynamic_graph;
+        let dynamic = lower_offsetof_expression(
+            &mut ctx, &mut fb, &dynamic_graph.expressions[0]).unwrap();
+        let SimdValue::Int { value, ty } = dynamic else {
+            panic!("dynamic offsetof result is not an integer");
+        };
+        assert_eq!(ty.bits, 64);
+        assert_eq!(fb.func.dfg.value_type(value), types::I64);
+    }
 }
 
 #[cfg(test)]
@@ -3714,6 +4617,84 @@ int main(void) {
         assert!(!baseline.stdout.is_empty());
         assert_eq!(baseline.stdout, generated.stdout,
             "vector builtin GCC differential mismatch");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gcc_execution_oracle_covers_retained_offsetof_with_vector_types() {
+        let dir = std::env::temp_dir().join(format!(
+            "edg-vector-offsetof-{}-{:?}",
+            std::process::id(), std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("offsetof_vector.c");
+        std::fs::write(&source, r#"
+typedef int v4si __attribute__((vector_size(16)));
+struct OfVec { char pad; long x; v4si v; int arr[3]; };
+struct OfNested { int a; struct OfVec inner; v4si tail[2]; };
+struct OfUnion { char pad; union OfU { long l; v4si v; } u; long tail; };
+struct OfComplex { char pad; double _Complex z; };
+long of_vec_field(void) { return (long)__builtin_offsetof(struct OfVec, v); }
+long of_arr_field(void) { return (long)__builtin_offsetof(struct OfVec, arr); }
+long of_arr_index(int i) { return (long)__builtin_offsetof(struct OfVec, arr[i]); }
+long of_arr_const(void) { return (long)__builtin_offsetof(struct OfVec, arr[2]); }
+long of_nested(void) { return (long)__builtin_offsetof(struct OfNested, inner.v); }
+long of_tail_index(int i) { return (long)__builtin_offsetof(struct OfNested, tail[i]); }
+long of_union_tail(void) { return (long)__builtin_offsetof(struct OfUnion, tail); }
+long of_union_member(void) { return (long)__builtin_offsetof(struct OfUnion, u.v); }
+long of_complex_field(void) { return (long)__builtin_offsetof(struct OfComplex, z); }
+"#).unwrap();
+        let driver = dir.join("driver.c");
+        std::fs::write(&driver, r#"
+#include <stdio.h>
+extern long of_vec_field(void);
+extern long of_arr_field(void);
+extern long of_arr_index(int);
+extern long of_arr_const(void);
+extern long of_nested(void);
+extern long of_tail_index(int);
+extern long of_union_tail(void);
+extern long of_union_member(void);
+extern long of_complex_field(void);
+int main(void) {
+    printf("vec=%ld arr=%ld arr2=%ld nested=%ld union_tail=%ld union_v=%ld complex=%ld\n",
+           of_vec_field(), of_arr_field(), of_arr_const(), of_nested(),
+           of_union_tail(), of_union_member(), of_complex_field());
+    for (int i = 0; i < 4; i++)
+        printf("arr[%d]=%ld tail[%d]=%ld\n", i, of_arr_index(i),
+               i, of_tail_index(i));
+    return 0;
+}
+"#).unwrap();
+        let compiled = crate::compile(&[
+            "edgcpfe", "--gcc", "--c11", "--no_strict_gnu",
+            "--gnu_version", "150300", source.to_str().unwrap(),
+        ]).expect("EDG snapshot for vector offsetof");
+        assert_eq!(compiled.status, 0);
+        let object = crate::codegen::emit_edg_object(&compiled.il)
+            .expect("offsetof must lower through SIMD CFG");
+        let object_path = dir.join("offsetof_vector.o");
+        std::fs::write(&object_path, object).unwrap();
+        let gcc_program = dir.join("gcc_offsetof_vector");
+        let edg_program = dir.join("edg_offsetof_vector");
+        let gcc = Command::new("gcc")
+            .args(["-std=gnu11", "-O2"])
+            .arg(&source).arg(&driver).arg("-o").arg(&gcc_program)
+            .output().unwrap();
+        assert!(gcc.status.success(), "GCC baseline build failed: {}",
+            String::from_utf8_lossy(&gcc.stderr));
+        let link = Command::new("gcc")
+            .args(["-std=gnu11", "-O2"])
+            .arg(&object_path).arg(&driver).arg("-o").arg(&edg_program)
+            .output().unwrap();
+        assert!(link.status.success(), "generated object link failed: {}",
+            String::from_utf8_lossy(&link.stderr));
+        let baseline = Command::new(&gcc_program).output().unwrap();
+        assert!(baseline.status.success());
+        let generated = Command::new(&edg_program).output().unwrap();
+        assert!(generated.status.success());
+        assert!(!baseline.stdout.is_empty());
+        assert_eq!(baseline.stdout, generated.stdout,
+            "vector offsetof GCC differential mismatch");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
