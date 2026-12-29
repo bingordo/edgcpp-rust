@@ -157,17 +157,41 @@ fn fp_address_and_compound_metadata_mutations_fail_closed() {
 }
 
 #[test]
-fn unsupported_static_local_storage_fails_before_object_emission() {
-    let source = fixture("m14_tls_static_locals_bad_aggregate.c");
+fn static_local_array_storage_matches_gcc() {
+    // The bridge exports exact initk_static constant images for
+    // function-local static aggregates, so static arrays lower with the
+    // same runtime behavior as GCC instead of failing closed.
+    let source = fixture("m14_static_local_array.c");
+    let driver = fixture("m14_static_local_array_driver.c");
     let compiled = compile(&["edgcpfe", "--c11", &source])
-        .expect("EDG bridge accepts parseable unsupported static initializer");
-    assert_eq!(compiled.status, 0);
-    let error = emit_edg_object(&compiled.il)
-        .expect_err("unsupported static aggregate initializer must reject");
-    let message = format!("{error:?}");
-    assert!(message.contains("aggregate initializer") ||
-            message.contains("static"), "unexpected diagnostic: {message}");
+        .expect("EDG bridge accepts static array fixture");
+    assert_eq!(compiled.status, 0, "EDG compilation status");
+    let object = emit_edg_object(&compiled.il).expect("emit ELF object");
+    assert_eq!(&object[..4], b"\x7fELF");
+    let dir = std::env::temp_dir().join(format!(
+        "edgcpp-static-array-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let object_path = dir.join("fixture.o");
+    fs::write(&object_path, &object).unwrap();
+    let oracle = dir.join("oracle");
+    let generated = dir.join("generated");
+    run_command(Command::new("gcc").args([
+        "-std=c11", "-O2", &source, &driver, "-o",
+    ]).arg(&oracle), "GCC oracle build");
+    run_command(Command::new("gcc").args([
+        "-std=c11", "-O2",
+    ]).arg(&object_path).args([&driver, "-o"]).arg(&generated), "EDG object link");
+    let baseline = Command::new(&oracle).output().expect("GCC oracle run");
+    let observed = Command::new(&generated).output().expect("EDG object run");
+    assert!(baseline.status.success() && observed.status.success());
+    assert_eq!(baseline.stdout, observed.stdout,
+        "static local array differential mismatch");
+    assert!(!baseline.stdout.is_empty(), "differential oracle produced no output");
+    let _ = fs::remove_dir_all(&dir);
+}
 
+#[test]
+fn unsupported_static_local_storage_fails_before_object_emission() {
     // Removing native owner metadata for a function-local static must fail
     // closed before any ELF bytes are produced, never treat it as automatic.
     let good_source = fixture("m14_tls_static_locals.c");

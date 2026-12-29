@@ -65,6 +65,7 @@ thread_local std::unordered_map<const void *, std::string> scope_statement_paths
 thread_local std::unordered_set<const void *> emitted_routines;
 thread_local std::unordered_set<const void *> emitted_member_edges;
 thread_local std::unordered_set<const void *> emitted_global_storage_records;
+thread_local std::unordered_set<const void *> emitted_local_static_inits;
 struct PendingStaticLocal {
   const void *variable;
   const void *routine;
@@ -3810,6 +3811,9 @@ static void prepare_lifetimes(a_scope_ptr body, uint32_t routine)
 static void emit_global_storage_records(a_variable_ptr v, uint32_t symbol_id,
                                         const std::string &name,
                                         bool force_local);
+static void emit_static_aggregate_image(a_constant_ptr root, a_type_ptr type,
+                                        uint32_t symbol_id,
+                                        a_variable_ptr v);
 
 static bool emit_local_scope(a_scope_ptr scope, uint32_t routine,
                              a_routine_ptr source_owner,
@@ -4001,6 +4005,40 @@ static bool emit_local_scope(a_scope_ptr scope, uint32_t routine,
           pending_static_locals.push_back({var, source_owner});
         }
       }
+    }
+  }
+  // EDG keeps a function-local static's initializer in a scope-owned
+  // local_static_variable_init entry (the variable itself only carries
+  // initk_function_local). Export each entry's effective initialization
+  // kind and exact initk_static constant image so the storage proof is
+  // complete for routine-owned static data; initk_dynamic entries stay
+  // opaque and fail closed in consumers through the event 14 kind.
+  for (a_local_static_variable_init_ptr init =
+           scope->local_static_variable_inits;
+       init != nullptr; init = init->next) {
+    a_variable_ptr var = init->variable;
+    if (var == nullptr || var->init_kind != initk_function_local ||
+        !emitted_local_static_inits.insert(init).second) {
+      report_incomplete_snapshot();
+      continue;
+    }
+    const char *raw_name = source_name(var->source_corresp);
+    const std::string name = function + "::" +
+        (raw_name == nullptr ? "<local>" : raw_name);
+    const uint32_t symbol = emit_symbol(var, 2, name);
+    if (symbol == 0) {
+      report_incomplete_snapshot();
+      continue;
+    }
+    emit_global_storage_records(var, symbol, name, true);
+    if (init->init_kind != initk_static && init->init_kind != initk_dynamic) {
+      report_incomplete_snapshot();
+      continue;
+    }
+    emit_record(14, {num(symbol), num(init->init_kind), num(1), num(0)});
+    if (init->init_kind == initk_static) {
+      emit_static_aggregate_image(init->initializer.constant, var->type,
+                                  symbol, var);
     }
   }
   // Count the native scope child list independently of event-30 traversal:
@@ -4636,6 +4674,92 @@ static void emit_initializer_expr(an_expr_node_ptr expr, uint32_t owner,
       })) report_incomplete_snapshot();
 }
 
+/// Emit the exact native constant aggregate initializer image and every
+/// symbolic pointer relocation for one storage owner, exactly once. Shared
+/// by file-scope objects and function-local static/TLS objects so both
+/// storage classes carry the same complete image proof (events 51/52/102/
+/// 103/105 and the C literal identity join of event 120).
+static void emit_static_aggregate_image(a_constant_ptr root, a_type_ptr type,
+                                        uint32_t symbol_id,
+                                        a_variable_ptr v)
+{
+  if (root == nullptr || type == nullptr) return;
+  std::string hex;
+  NativeAggregateRelocations relocations;
+  if (aggregate_initializer_image(root, type, hex, &relocations)) {
+    emit_record(51, {num(symbol_id), num(emit_type(type, 0)), txt(hex)});
+    for (const auto &reloc : relocations) {
+      if (reloc.byte_offset > std::numeric_limits<uint32_t>::max()) {
+        report_incomplete_snapshot();
+        break;
+      }
+      if (reloc.literal != nullptr) {
+        auto found=static_literal_ids.find(reloc.literal);
+        uint32_t id=0;
+        if (found==static_literal_ids.end()) {
+          if (static_literal_ids.size()>=std::numeric_limits<uint32_t>::max()) {
+            report_incomplete_snapshot();
+            break;
+          }
+          std::string image;
+          if (!native_static_literal_image(reloc.literal,image)) {
+            report_incomplete_snapshot();
+            break;
+          }
+          const uint32_t ty=emit_type(reloc.literal->type,0);
+          if (ty==0) {
+            report_incomplete_snapshot();
+            break;
+          }
+          id=static_cast<uint32_t>(static_literal_ids.size()+1);
+          static_literal_ids.emplace(reloc.literal,id);
+          emit_record(RECORD_STATIC_LITERAL_OBJECT,
+                      {num(id),num(ty),txt(image)});
+          if (C_mode()) {
+            const auto identity=literal_identity(reloc.literal);
+            if (identity==0) break;
+            emit_record(RECORD_LITERAL_IDENTITY,
+                {num(1),absent(),absent(),absent(),num(id),num(identity)});
+          }
+        } else {
+          id=found->second;
+        }
+        emit_record(RECORD_STATIC_LITERAL_RELOCATION,
+                    {num(symbol_id),num(reloc.byte_offset),num(id),
+                     signed_num(reloc.addend)});
+        continue;
+      }
+      if (reloc.routine!=nullptr) {
+        // Source routine metadata remains the sole source of the
+        // actual linker identity; event 105 is not an inferred name.
+        const auto rid=emit_symbol(reloc.routine,1,
+            declaration_name(reloc.routine->source_corresp,true,true));
+        emit_routine_type(reloc.routine);
+        if (rid==0) {
+          report_incomplete_snapshot();
+          break;
+        }
+        emit_record(RECORD_STATIC_ROUTINE_RELOCATION,
+                    {num(symbol_id),num(reloc.byte_offset),
+                     num(rid),signed_num(reloc.addend)});
+        continue;
+      }
+      if (reloc.target==nullptr) {
+        report_incomplete_snapshot();
+        break;
+      }
+      const auto target=emit_symbol(
+          reloc.target,2,
+          declaration_name(reloc.target->source_corresp,false));
+      emit_variable_type(reloc.target);
+      emit_record(52,{num(symbol_id),num(reloc.byte_offset),
+                      num(target),signed_num(reloc.addend)});
+    }
+  } else {
+    diagnose_weak_static_image(v);
+  }
+}
+
 /// Emit native storage metadata, materialization provenance and constant
 /// scalar initializer images exactly once for a file-scope object or a
 /// function-local static/TLS object. Function-local statics are owned by
@@ -4729,6 +4853,30 @@ static void emit_global_storage_records(a_variable_ptr v, uint32_t symbol_id,
       emit_record(RECORD_LONG_DOUBLE_GLOBAL_INITIALIZER,
                   {num(symbol_id), num(type_id), num(ld_low), num(ld_high)});
     }
+  }
+  if (v->init_kind == initk_function_local) {
+    // EDG stores a function-local static's initializer in a scope-owned
+    // local_static_variable_init entry, not on the variable; the
+    // emit_local_scope init-entry walk exports the effective event 14
+    // classification and constant image from that entry.
+    return;
+  }
+  // Every other admitted storage owner carries its exact native
+  // initializer classification and constant aggregate image, whether the
+  // object is file-scope or a function-local static/TLS object owned
+  // through event 32. EDG only ever writes v->uninitialized=TRUE
+  // (decl_inits.c) and never initializes it to FALSE, so reading it is
+  // uninitialized-memory UB; derive the same fail-closed meaning from
+  // reliably-set fields. Aggregate and dynamic initializers beyond this
+  // exact initk_static constant image stay opaque.
+  const unsigned uninitialized =
+      (!v->has_explicit_initializer && v->init_kind == initk_none &&
+       v->storage_class != sc_extern) ? 1u : 0u;
+  emit_record(14, {num(symbol_id), num(v->init_kind),
+                   num(v->has_explicit_initializer ? 1 : 0),
+                   num(uninitialized)});
+  if (v->init_kind == initk_static) {
+    emit_static_aggregate_image(v->initializer.constant, v->type, symbol_id, v);
   }
 }
 
@@ -5182,15 +5330,10 @@ static void collect_scope_contents(a_scope_ptr scope,const std::string &prefix)
         // cross-region enclosing_routine pointer on hoisted statics.
         pending_named_statics.push_back({v, name});
       }
-      // EDG only ever writes v->uninitialized=TRUE (decl_inits.c) and never
-      // initializes it to FALSE, so reading it is uninitialized-memory UB.
-      // Derive the same fail-closed meaning from reliably-set fields.
-      const unsigned uninitialized =
-          (!v->has_explicit_initializer && v->init_kind == initk_none &&
-           v->storage_class != sc_extern) ? 1u : 0u;
-      emit_record(14, {num(symbol_id), num(v->init_kind),
-                       num(v->has_explicit_initializer ? 1 : 0),
-                       num(uninitialized)});
+      // The exact native initializer classification (event 14) and constant
+      // aggregate image with its symbolic relocations (events 51/52/102/
+      // 103/105/120) are emitted once by emit_global_storage_records above,
+      // for file-scope objects and function-local static/TLS objects alike.
       // In the optional legacy patch-startup mode EDG records its root
       // as a *routine address* in its compiler-generated "__link" static
       // aggregate. Preserve the exact native function pointer, rather than
@@ -5233,85 +5376,10 @@ static void collect_scope_contents(a_scope_ptr scope,const std::string &prefix)
         }
       }
 #endif
-      // Integer and IEEE scalar initializer images are emitted with the
-      // storage identity above. Aggregate/dynamic initializers stay opaque.
-      if (v->init_kind == initk_static && v->initializer.constant != nullptr) {
-        std::string hex;
-        NativeAggregateRelocations relocations;
-        if (aggregate_initializer_image(v->initializer.constant, v->type,
-                                        hex, &relocations)) {
-          emit_record(51, {num(symbol_id), num(emit_type(v->type, 0)), txt(hex)});
-          for (const auto &reloc : relocations) {
-            if (reloc.byte_offset > std::numeric_limits<uint32_t>::max()) {
-              report_incomplete_snapshot();
-              break;
-            }
-            if (reloc.literal != nullptr) {
-              auto found=static_literal_ids.find(reloc.literal);
-              uint32_t id=0;
-              if (found==static_literal_ids.end()) {
-                if (static_literal_ids.size()>=std::numeric_limits<uint32_t>::max()) {
-                  report_incomplete_snapshot();
-                  break;
-                }
-                std::string image;
-                if (!native_static_literal_image(reloc.literal,image)) {
-                  report_incomplete_snapshot();
-                  break;
-                }
-                const uint32_t ty=emit_type(reloc.literal->type,0);
-                if (ty==0) {
-                  report_incomplete_snapshot();
-                  break;
-                }
-                id=static_cast<uint32_t>(static_literal_ids.size()+1);
-                static_literal_ids.emplace(reloc.literal,id);
-                emit_record(RECORD_STATIC_LITERAL_OBJECT,
-                            {num(id),num(ty),txt(image)});
-                if (C_mode()) {
-                  const auto identity=literal_identity(reloc.literal);
-                  if (identity==0) break;
-                  emit_record(RECORD_LITERAL_IDENTITY,
-                      {num(1),absent(),absent(),absent(),num(id),num(identity)});
-                }
-              } else {
-                id=found->second;
-              }
-              emit_record(RECORD_STATIC_LITERAL_RELOCATION,
-                          {num(symbol_id),num(reloc.byte_offset),num(id),
-                           signed_num(reloc.addend)});
-              continue;
-            }
-            if (reloc.routine!=nullptr) {
-              // Source routine metadata remains the sole source of the
-              // actual linker identity; event 105 is not an inferred name.
-              const auto rid=emit_symbol(reloc.routine,1,
-                  declaration_name(reloc.routine->source_corresp,true,true));
-              emit_routine_type(reloc.routine);
-              if (rid==0) {
-                report_incomplete_snapshot();
-                break;
-              }
-              emit_record(RECORD_STATIC_ROUTINE_RELOCATION,
-                          {num(symbol_id),num(reloc.byte_offset),
-                           num(rid),signed_num(reloc.addend)});
-              continue;
-            }
-            if (reloc.target==nullptr) {
-              report_incomplete_snapshot();
-              break;
-            }
-            const auto target=emit_symbol(
-                reloc.target,2,
-                declaration_name(reloc.target->source_corresp,false));
-            emit_variable_type(reloc.target);
-            emit_record(52,{num(symbol_id),num(reloc.byte_offset),
-                            num(target),signed_num(reloc.addend)});
-          }
-        } else {
-          diagnose_weak_static_image(v);
-        }
-      }
+      // The initk_static constant aggregate image and its symbolic
+      // relocations were already emitted once by
+      // emit_global_storage_records above (shared with function-local
+      // static/TLS storage); dynamic initializers stay opaque here.
       if (v->init_kind == initk_dynamic && v->initializer.dynamic != nullptr) {
         a_dynamic_init_ptr dyn = v->initializer.dynamic;
         an_expr_node_ptr expr = nullptr;
@@ -5658,6 +5726,7 @@ extern "C" int edgcpp_compile(int argc, char **argv,
   emitted_routines.clear();
   emitted_member_edges.clear();
   emitted_global_storage_records.clear();
+  emitted_local_static_inits.clear();
   routine_names.clear();
   used_routine_names.clear();
   unresolved_members.clear();
@@ -5690,6 +5759,7 @@ extern "C" int edgcpp_compile(int argc, char **argv,
   emitted_routines.clear();
   emitted_member_edges.clear();
   emitted_global_storage_records.clear();
+  emitted_local_static_inits.clear();
   routine_names.clear();
   used_routine_names.clear();
   unresolved_members.clear();

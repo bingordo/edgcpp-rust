@@ -152,10 +152,14 @@ fn fp_aggregate_global_string_literal_lowers() {
 }
 
 #[test]
-fn fp_aggregate_static_local_remains_fail_closed() {
-    fp_fail_closed(
-        "m8_fp_aggregate_bad_static_local.c",
-        "no single supported aggregate initializer",
+fn static_local_aggregates_match_gcc() {
+    // The bridge exports exact initk_static constant images for
+    // function-local static aggregates (event 51 plus their literal
+    // relocations), so the CFG global image path lowers them with the same
+    // runtime behavior as GCC instead of failing closed.
+    differential(
+        "m14_static_local_aggregates.c", "m14_static_local_aggregates_driver.c",
+        &["--c11"], "c11",
     );
 }
 
